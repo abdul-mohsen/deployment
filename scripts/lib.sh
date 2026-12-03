@@ -1210,6 +1210,88 @@ openobserve_reconcile_tenant_apps() {
     return 0
 }
 
+# Read-only helper that computes and exports derived OpenTelemetry & metrics
+# environment variables for zatca-daemon without mutating Docker state. Safe to
+# call during --validate-only and verify-zatca-environment.sh Stage 3 checks.
+openobserve_export_zatca_env_readonly() {
+    local mode otlp_headers environment
+    mode="$(openobserve_telemetry_mode)"
+    [ "$mode" = "enabled" ] || return 0
+
+    openobserve_network_name >/dev/null || return 0
+    otlp_headers="$(openobserve_otlp_headers)" || return 0
+    environment="$(openobserve_environment_name)"
+
+    export ZATCA_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${ZATCA_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-${OPENOBSERVE_OTLP_ENDPOINT}}"
+    export ZATCA_OTEL_EXPORTER_OTLP_TRACES_PROTOCOL="${ZATCA_OTEL_EXPORTER_OTLP_TRACES_PROTOCOL:-http/protobuf}"
+    export ZATCA_OTEL_EXPORTER_OTLP_HEADERS="${ZATCA_OTEL_EXPORTER_OTLP_HEADERS:-${otlp_headers}}"
+    export ZATCA_OTEL_SERVICE_NAME="${ZATCA_OTEL_SERVICE_NAME:-ifritah-zatca-daemon}"
+    export ZATCA_OTEL_RESOURCE_ATTRIBUTES="${ZATCA_OTEL_RESOURCE_ATTRIBUTES:-service.namespace=ifritah,deployment.environment=${environment}}"
+    export ZATCA_OTEL_PROPAGATORS="${ZATCA_OTEL_PROPAGATORS:-tracecontext,baggage}"
+    export ZATCA_METRICS_TOKEN="${ZATCA_METRICS_TOKEN:-${OPENOBSERVE_TENANT_OTLP_TOKEN}}"
+    return 0
+}
+
+# Prepare optional OpenTelemetry & metrics environment variables and ensure the
+# private ingest network exists before starting zatca-daemon. Always fails open
+# so ZATCA daemon lifecycle is never blocked by observability unavailability.
+openobserve_prepare_zatca_env() {
+    local mode network
+    mode="$(openobserve_telemetry_mode)"
+    [ "$mode" = "enabled" ] || return 0
+
+    network="$(openobserve_network_name)" || return 0
+    if ! openobserve_ensure_network "$network"; then
+        openobserve_warn \
+            "collector network is unavailable; starting zatca-daemon without telemetry wiring."
+        return 0
+    fi
+    openobserve_export_zatca_env_readonly
+    return 0
+}
+
+# Attach or detach a running zatca-daemon container on the approved private
+# observability network(s) fail-open.
+openobserve_reconcile_zatca_network() {
+    local container="${1:-${ZATCA_DAEMON_CONTAINER:-zatca-daemon}}"
+    local mode network container_id exporters_network="ifritah-observability-openobserve-exporters"
+    command -v docker >/dev/null 2>&1 || return 0
+    container_id="$(docker ps -q --filter "name=^/${container}$" 2>/dev/null | head -n 1 || true)"
+    [ -n "$container_id" ] || return 0
+
+    mode="$(openobserve_telemetry_mode)"
+    case "$mode" in
+        enabled)
+            network="$(openobserve_network_name)" || return 0
+            if openobserve_ensure_network "$network"; then
+                if ! openobserve_network_contains_container "$network" "$container_id"; then
+                    docker network connect "$network" "$container_id" >/dev/null 2>&1 || \
+                        openobserve_warn "could not connect $container to '$network'."
+                fi
+            fi
+            # Connect to the private exporters bridge when present so
+            # nats-exporter-openobserve can reach zatca-daemon:8222 without
+            # exposing NATS monitor outside loopback.
+            if docker network inspect "$exporters_network" >/dev/null 2>&1; then
+                if ! openobserve_network_contains_container "$exporters_network" "$container_id"; then
+                    docker network connect "$exporters_network" "$container_id" >/dev/null 2>&1 || \
+                        openobserve_warn "could not connect $container to '$exporters_network'."
+                fi
+            fi
+            ;;
+        disabled)
+            for network in "$OPENOBSERVE_DEFAULT_NETWORK_NAME" "$exporters_network"; do
+                if docker network inspect "$network" >/dev/null 2>&1 &&
+                    openobserve_network_contains_container "$network" "$container_id"; then
+                    docker network disconnect "$network" "$container_id" >/dev/null 2>&1 || \
+                        openobserve_warn "could not disconnect $container from '$network'."
+                fi
+            done
+            ;;
+    esac
+    return 0
+}
+
 # Reconcile Dokku's persisted public routing for one tenant.
 #
 # Dokku stores domains and config independently from BASE_DOMAIN. Callers that

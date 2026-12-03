@@ -126,3 +126,77 @@ func TestLocalPublicURLRemainsConfigurable(t *testing.T) {
 		t.Fatalf("PublicURLForHost() = %q, want http://localhost", got)
 	}
 }
+
+func TestNormalizeExternalUIURL(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{in: "", want: ""},
+		{in: "   ", want: ""},
+		{in: "http://127.0.0.1:5080", want: "http://127.0.0.1:5080"},
+		{in: "http://127.0.0.1:8089/", want: "http://127.0.0.1:8089"},
+		{in: "HTTPS://Obs.Example.COM/openobserve/", want: "https://obs.example.com/openobserve"},
+		{in: "https://ops.example.com:8443/dozzle", want: "https://ops.example.com:8443/dozzle"},
+	}
+	for _, tc := range valid {
+		got, err := NormalizeExternalUIURL(tc.in)
+		if err != nil {
+			t.Fatalf("NormalizeExternalUIURL(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("NormalizeExternalUIURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"javascript:alert(1)",
+		"JAVASCRIPT:alert(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"vbscript:msgbox(1)",
+		"file:///etc/passwd",
+		"//evil.example.com",
+		"127.0.0.1:5080",
+		"https://user:pass@obs.example.com",
+		"https://obs.example.com?foo=bar",
+		"https://obs.example.com#frag",
+		"https://obs.example.com:99999",
+		"http://obs.example.com\nX-Injected: 1",
+	}
+	for _, raw := range invalid {
+		if got, err := NormalizeExternalUIURL(raw); err == nil {
+			t.Fatalf("NormalizeExternalUIURL(%q) unexpectedly succeeded with %q", raw, got)
+		}
+	}
+}
+
+func TestLoadValidatesObservabilityUIURLs(t *testing.T) {
+	setLoadURLTestEnv(t)
+	t.Setenv("DASHBOARD_ENV", "dev")
+	t.Setenv("BASE_DOMAIN", "dev.ifritah.com")
+	t.Setenv("PUBLIC_PROTOCOL", "http")
+	t.Setenv("OBSERVABILITY_UI_URL", "https://obs.example.com/")
+	t.Setenv("DOZZLE_UI_URL", "http://127.0.0.1:8089/")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ObservabilityUIURL != "https://obs.example.com" {
+		t.Fatalf("ObservabilityUIURL = %q", cfg.ObservabilityUIURL)
+	}
+	if cfg.DozzleUIURL != "http://127.0.0.1:8089" {
+		t.Fatalf("DozzleUIURL = %q", cfg.DozzleUIURL)
+	}
+
+	t.Setenv("OBSERVABILITY_UI_URL", "javascript:alert(1)")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load accepted javascript: OBSERVABILITY_UI_URL")
+	}
+
+	t.Setenv("OBSERVABILITY_UI_URL", "")
+	t.Setenv("DOZZLE_UI_URL", "data:text/html,boom")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load accepted data: DOZZLE_UI_URL")
+	}
+}

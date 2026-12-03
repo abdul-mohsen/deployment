@@ -38,6 +38,8 @@ services:
       APP_IMAGE_DIGEST: ${DASHBOARD_IMAGE_DIGEST:-}
       APP_IMAGE_COMMIT: ${DASHBOARD_IMAGE_REVISION:-}
       DEPLOYMENT_SCRIPTS_REVISION: ${DEPLOYMENT_SCRIPTS_REVISION:-}
+      OBSERVABILITY_UI_URL: ${OBSERVABILITY_UI_URL:-}
+      DOZZLE_UI_URL: ${DOZZLE_UI_URL:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./dashboard.env:/app/dashboard.env

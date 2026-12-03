@@ -181,6 +181,12 @@
       <a href="/scripts/tail-logs?tenant={{.Tenant}}" class="quick-link">Tail logs</a>
       <a href="/scripts/sync-tenant-nats?tenant={{.Tenant}}" class="quick-link">Sync NATS</a>
       <a href="/scripts/verify-zatca-environment?tenant={{.Tenant}}&amp;nats_only=1" class="quick-link">Verify NATS</a>
+      {{with .ObsLinks}}
+      {{if .TenantLogsURL}}<a href="{{.TenantLogsURL}}" target="_blank" rel="noopener noreferrer" class="quick-link">Tenant Logs ↗</a>{{end}}
+      {{if .TenantErrorsURL}}<a href="{{.TenantErrorsURL}}" target="_blank" rel="noopener noreferrer" class="quick-link">Errors / 5xx ↗</a>{{end}}
+      {{if .TenantSlowTracesURL}}<a href="{{.TenantSlowTracesURL}}" target="_blank" rel="noopener noreferrer" class="quick-link">Slow Traces ↗</a>{{end}}
+      {{if .TenantDozzleURL}}<a href="{{.TenantDozzleURL}}" target="_blank" rel="noopener noreferrer" class="quick-link">Live Tail (Dozzle) ↗</a>{{end}}
+      {{end}}
       <a href="/tenants/{{.Tenant}}/accounting-export" class="quick-link">Export accounting ↓</a>
       <a href="/scripts/remove-tenant?_pos_name={{.Tenant}}" class="quick-link danger">Delete tenant</a>
     </div>

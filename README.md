@@ -517,12 +517,21 @@ delivery remains opt-in and requires an operator-approved egress path.
 
 The separate OpenObserve deployment-only pilot is documented in
 [`docs/runbooks/openobserve-pilot.md`](docs/runbooks/openobserve-pilot.md).
-It uses its own Compose file/profile, private loopback publication, persistent
-storage, and native credentials file. Tenant application trace wiring remains
-off by default and is enabled only with
+It uses its own Compose file/profile (`dashboard/docker-compose.openobserve.yml`),
+private loopback publication (OpenObserve UI on `127.0.0.1:5080` and read-only
+Dozzle live container log/crash companion on `127.0.0.1:8089`), persistent
+storage, disk-backed OTLP gateway queues, and native credentials file. Alloy
+collects allow-listed logs from the dashboard, tenant apps, platform services
+(`zatca-daemon`, `nats`, `dokku`), container crash/OOM lifecycle events, and
+optional host Nginx JSON logs (`OBS_NGINX_LOG_DIR`), with optional NATS
+JetStream (`--profile openobserve-nats`) and MySQL `performance_schema`
+(`--profile openobserve-mysql`) exporters. Tenant application and ZATCA daemon
+trace wiring remain off by default and are enabled only with
 `OPENOBSERVE_TENANT_TELEMETRY_ENABLED=true`; the scripts attach apps to the
 fixed internal network and configure private OTLP traces without copying
-OpenObserve credentials into tenant apps.
+OpenObserve credentials into tenant apps. Optional `OBSERVABILITY_UI_URL` and
+`DOZZLE_UI_URL` settings add external admin deep-links to the dashboard Fleet
+header and per-tenant Quick links without proxying telemetry through Go.
 
 ## Initial setup
 

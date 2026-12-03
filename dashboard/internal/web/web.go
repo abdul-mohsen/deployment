@@ -351,6 +351,7 @@ func (s *server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		"UpdatedAt":      snap.UpdatedAt,
 		"Refreshing":     snap.Refreshing,
 		"IsAdmin":        s.isAdminRequest(r),
+		"ObsLinks":       fleetObservabilityLinks(s.cfg),
 	}
 	s.render(w, "index.html", data)
 }
@@ -443,6 +444,7 @@ func (s *server) handleTenant(w http.ResponseWriter, r *http.Request) {
 		"BackupRetentionDays": backupRetentionDays(s.cfg.BackupRetentionDays),
 		"MaxUserBackups":      50,
 		"Snapshot":            snapshot,
+		"ObsLinks":            tenantObservabilityLinks(s.cfg, name),
 	})
 }
 

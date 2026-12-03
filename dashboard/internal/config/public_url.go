@@ -274,3 +274,55 @@ func splitPublicHostPort(host string) (hostname, port string) {
 	}
 	return hostname, ""
 }
+
+// NormalizeExternalUIURL validates an optional external admin UI base URL
+// (such as OpenObserve or Dozzle). Only explicit http:// and https:// URLs
+// with a valid host and no embedded credentials, query, or fragment are
+// accepted. Empty input returns "", nil.
+func NormalizeExternalUIURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || r == ' ' || r == '\t' {
+			return "", fmt.Errorf("URL must not contain whitespace or control characters")
+		}
+	}
+	if strings.HasPrefix(raw, "//") {
+		return "", fmt.Errorf("URL must include an explicit http:// or https:// scheme")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid URL %q: %w", raw, err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("URL scheme must be http or https (got %q)", parsed.Scheme)
+	}
+	if parsed.User != nil {
+		return "", fmt.Errorf("URL userinfo is not allowed")
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("base URL must not include a query or fragment")
+	}
+	hostname := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	if !validPublicHostname(hostname) {
+		return "", fmt.Errorf("invalid hostname %q", hostname)
+	}
+	port := parsed.Port()
+	if port != "" {
+		n, parseErr := strconv.Atoi(port)
+		if parseErr != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("invalid port %q", port)
+		}
+	}
+	host := hostname
+	if port != "" {
+		host = net.JoinHostPort(hostname, port)
+	} else if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	}
+	cleanPath := strings.TrimRight(parsed.EscapedPath(), "/")
+	return scheme + "://" + host + cleanPath, nil
+}

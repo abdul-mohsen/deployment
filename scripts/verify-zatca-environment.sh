@@ -297,13 +297,14 @@ init_secrets_file() {
     fi
 
     python3 - "$SECRETS_FILE" "$SELECTED_CONFIG_FILE" "$install_candidate" "$dotenv_candidate" <<'PY' 2>/dev/null || true
+import base64
 import os
 import re
 import sys
 
 out_path, cfg_path, install_path, dotenv_path = sys.argv[1:5]
 secret_key_re = re.compile(
-    r"(?:PASS|PASSWORD|PASSWD|SECRET|TOKEN|ENCRYPT_KEY|PRIVATE_KEY|API_KEY|AUTH_KEY)",
+    r"(?:PASS|PASSWORD|PASSWD|SECRET|TOKEN|ENCRYPT_KEY|PRIVATE_KEY|API_KEY|AUTH_KEY|OTLP_HEADERS)",
     re.IGNORECASE,
 )
 known_secret_keys = {
@@ -317,6 +318,8 @@ known_secret_keys = {
     "MYSQL_ADMIN_PASSWORD",
     "WEBHOOK_SECRET",
     "OPENOBSERVE_TENANT_OTLP_TOKEN",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "ZATCA_OTEL_EXPORTER_OTLP_HEADERS",
     "METRICS_TOKEN",
     "DB_PASS",
     "ADMIN_DB_PASS",
@@ -331,16 +334,20 @@ known_secret_keys = {
 
 secrets = set()
 
-def add_val(v):
+def add_val(v, key=""):
     if not isinstance(v, str):
         return
     s = v.strip()
     if len(s) >= 4:
         secrets.add(s)
+        if key == "OPENOBSERVE_TENANT_OTLP_TOKEN":
+            encoded = base64.b64encode(("ifritah-tenant:" + s).encode("utf-8")).decode("ascii")
+            secrets.add(encoded)
+            secrets.add("Authorization=Basic " + encoded)
 
 for k, v in os.environ.items():
     if k in known_secret_keys or secret_key_re.search(k):
-        add_val(v)
+        add_val(v, k)
 
 def parse_env_file(path):
     if not path or not os.path.isfile(path):
@@ -358,9 +365,9 @@ def parse_env_file(path):
                 k, v = line.split("=", 1)
                 k = k.strip()
                 if k in known_secret_keys or secret_key_re.search(k):
-                    add_val(v)
+                    add_val(v, k)
                     if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-                        add_val(v[1:-1])
+                        add_val(v[1:-1], k)
     except OSError:
         pass
 
@@ -382,8 +389,12 @@ import re
 import sys
 
 secrets_path = sys.argv[1]
+known_secret_keys = {
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "ZATCA_OTEL_EXPORTER_OTLP_HEADERS",
+}
 secret_key_re = re.compile(
-    r"(?:PASS|PASSWORD|PASSWD|SECRET|TOKEN|ENCRYPT_KEY|PRIVATE_KEY|API_KEY|AUTH_KEY)",
+    r"(?:PASS|PASSWORD|PASSWD|SECRET|TOKEN|ENCRYPT_KEY|PRIVATE_KEY|API_KEY|AUTH_KEY|OTLP_HEADERS)",
     re.IGNORECASE,
 )
 try:
@@ -407,7 +418,7 @@ for item in items:
     if not isinstance(item, str) or "=" not in item:
         continue
     k, v = item.split("=", 1)
-    if secret_key_re.search(k) and len(v.strip()) >= 4:
+    if (k in known_secret_keys or secret_key_re.search(k)) and len(v.strip()) >= 4:
         existing.add(v.strip())
 
 with open(secrets_path, "w", encoding="utf-8") as fh:
@@ -1617,8 +1628,15 @@ else
         COMPOSE_ERR_FILE="$(mktemp 2>/dev/null || true)"
         [ -z "$COMPOSE_ERR_FILE" ] || chmod 600 "$COMPOSE_ERR_FILE" 2>/dev/null || true
         if compose_json="$(
-            docker compose --env-file "$CONFIG_FILE" -f "$COMPOSE_FILE" \
-                --profile zatca config --format json 2>"${COMPOSE_ERR_FILE:-/dev/null}"
+            (
+                if [ -f "${SCRIPT_DIR}/lib.sh" ]; then
+                    # shellcheck disable=SC1091
+                    source "${SCRIPT_DIR}/lib.sh"
+                    openobserve_export_zatca_env_readonly >/dev/null 2>&1 || true
+                fi
+                docker compose --env-file "$CONFIG_FILE" -f "$COMPOSE_FILE" \
+                    --profile zatca config --format json
+            ) 2>"${COMPOSE_ERR_FILE:-/dev/null}"
         )"; then
             emit_pass "compose.resolved" "daemon Compose environment resolved"
         else
@@ -1662,6 +1680,7 @@ secrets.sort(key=len, reverse=True)
 
 secret_env_keys = {
     "DB_PASS", "ADMIN_DB_PASS", "ENCRYPT_KEY", "NATS_PASSWORD", "MONITOR_PASS", "SMTP_PASS",
+    "OTEL_EXPORTER_OTLP_HEADERS", "ZATCA_OTEL_EXPORTER_OTLP_HEADERS", "METRICS_TOKEN",
 }
 secret_key_re = re.compile(r"(?:PASS|PASSWORD|SECRET|TOKEN|ENCRYPT_KEY)", re.IGNORECASE)
 
@@ -1999,6 +2018,7 @@ secrets.sort(key=len, reverse=True)
 
 secret_keys = {
     "DB_PASS", "ADMIN_DB_PASS", "ENCRYPT_KEY", "NATS_PASSWORD", "MONITOR_PASS", "SMTP_PASS",
+    "OTEL_EXPORTER_OTLP_HEADERS", "ZATCA_OTEL_EXPORTER_OTLP_HEADERS", "METRICS_TOKEN",
 }
 secret_key_re = re.compile(r"(?:PASS|PASSWORD|PASSWD|SECRET|TOKEN|ENCRYPT_KEY|PRIVATE_KEY|API_KEY)", re.IGNORECASE)
 
@@ -3387,8 +3407,12 @@ exec_cid = os.environ.get("NATS_PROBE_EXEC_CID", "").strip()
 env_json_file = os.environ.get("NATS_PROBE_ENV_JSON_FILE", "").strip()
 
 host_ca_file = os.environ.get("NATS_PROBE_CA_FILE", "").strip()
+known_secret_keys = {
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "ZATCA_OTEL_EXPORTER_OTLP_HEADERS",
+}
 secret_key_re = re.compile(
-    r"(?:PASS|PASSWORD|PASSWD|SECRET|TOKEN|ENCRYPT_KEY|PRIVATE_KEY|API_KEY|AUTH_KEY)",
+    r"(?:PASS|PASSWORD|PASSWD|SECRET|TOKEN|ENCRYPT_KEY|PRIVATE_KEY|API_KEY|AUTH_KEY|OTLP_HEADERS)",
     re.IGNORECASE,
 )
 
@@ -3409,7 +3433,7 @@ if env_json_file and os.path.isfile(env_json_file):
                 if isinstance(item, str) and "=" in item:
                     k, v = item.split("=", 1)
                     container_env[k] = v
-                    if secret_key_re.search(k) and len(v.strip()) >= 4 and v.strip() not in secret_vals:
+                    if (k in known_secret_keys or secret_key_re.search(k)) and len(v.strip()) >= 4 and v.strip() not in secret_vals:
                         secret_vals.append(v.strip())
     except Exception:
         container_env = {}

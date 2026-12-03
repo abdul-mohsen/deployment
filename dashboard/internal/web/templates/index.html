@@ -21,6 +21,11 @@
     <a href="/scripts/deploy-all" class="btn btn-secondary quick-create-sync">Sync image</a>
     <a href="/scripts/sync-tenant-nats" class="btn btn-secondary quick-create-sync">Sync NATS</a>
     <a href="/scripts/verify-zatca-environment" class="btn btn-secondary quick-create-sync">Verify ZATCA</a>
+    {{with .ObsLinks}}
+    {{if .LogsURL}}<a href="{{.LogsURL}}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary quick-create-sync">Logs &amp; Traces ↗</a>{{end}}
+    {{if .ErrorsURL}}<a href="{{.ErrorsURL}}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary quick-create-sync">Errors / 5xx ↗</a>{{end}}
+    {{if .DozzleURL}}<a href="{{.DozzleURL}}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary quick-create-sync">Live Logs ↗</a>{{end}}
+    {{end}}
   </div>
 </div>
 

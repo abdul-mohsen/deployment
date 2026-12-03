@@ -39,6 +39,8 @@ type Config struct {
 	MySQLPort           string // MySQL port for accounting export queries.
 	MySQLAdminUser      string // least-privileged deployment account for direct MySQL operations.
 	MySQLAdminPassword  string // password for the deployment account.
+	ObservabilityUIURL  string // optional external OpenObserve UI base URL (http/https only).
+	DozzleUIURL         string // optional external Dozzle UI base URL (http/https only).
 }
 
 // Load reads configuration from the process environment.
@@ -91,6 +93,8 @@ func Load() (Config, error) {
 		MySQLPort:           envOr("MYSQL_PORT", "3306"),
 		MySQLAdminUser:      mysqlAdminUser(),
 		MySQLAdminPassword:  mysqlAdminPassword(),
+		ObservabilityUIURL:  os.Getenv("OBSERVABILITY_UI_URL"),
+		DozzleUIURL:         os.Getenv("DOZZLE_UI_URL"),
 	}
 	if baseDomain, err := normalizeBaseDomain(c.BaseDomain); err != nil {
 		return c, fmt.Errorf("BASE_DOMAIN: %w", err)
@@ -100,6 +104,16 @@ func Load() (Config, error) {
 	c.PublicProtocol = c.publicProtocol()
 	if err := c.ValidatePublicURL(); err != nil {
 		return c, err
+	}
+	if obsURL, err := NormalizeExternalUIURL(c.ObservabilityUIURL); err != nil {
+		return c, fmt.Errorf("OBSERVABILITY_UI_URL: %w", err)
+	} else {
+		c.ObservabilityUIURL = obsURL
+	}
+	if dozzleURL, err := NormalizeExternalUIURL(c.DozzleUIURL); err != nil {
+		return c, fmt.Errorf("DOZZLE_UI_URL: %w", err)
+	} else {
+		c.DozzleUIURL = dozzleURL
 	}
 	if c.AdminUser == "" || c.AdminHash == "" {
 		return c, fmt.Errorf("ADMIN_USER and ADMIN_PASSWORD_HASH are required")

@@ -13,6 +13,7 @@ ARG_VERBOSE=false
 ARG_DB_ONLY=false
 ARG_NATS_ONLY=false
 ARG_TENANT_DBS=()
+ARG_TENANTS=()
 
 SECRETS_FILE=""
 SHADOWED_PASSWORDS_FILE=""
@@ -77,6 +78,9 @@ Options:
   --tenant-db DB_NAME             Verify a live ZATCA onboarding responder on
                                   control.zatca.onboard.<DB_NAME>.* using a side-effect-free
                                   validation probe (repeatable; also --tenant-db=DB_NAME)
+  --tenant NAME                   Limit Stage 6 Dokku wiring and deployed container checks
+                                  to the named tenant(s) (repeatable; accepts NAME or
+                                  NAME-backend; also --tenant=NAME)
   --verbose, -v                   Include full non-secret mapped daemon env table,
                                   matching drift details, grant lines, and deeper logs
   -h, --help                      Show this help
@@ -143,6 +147,20 @@ while [ "$#" -gt 0 ]; do
             ARG_TENANT_DBS+=("$arg_val")
             shift
             ;;
+        --tenant)
+            [ "$#" -ge 2 ] || config_error "--tenant requires a tenant name"
+            [ -n "$2" ] || config_error "--tenant requires a tenant name"
+            [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || config_error "--tenant must be a valid tenant name (1-63 ASCII letters, digits, dots, underscores, or hyphens)"
+            ARG_TENANTS+=("$2")
+            shift 2
+            ;;
+        --tenant=*)
+            arg_val="${1#*=}"
+            [ -n "$arg_val" ] || config_error "--tenant requires a tenant name"
+            [[ "$arg_val" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || config_error "--tenant must be a valid tenant name (1-63 ASCII letters, digits, dots, underscores, or hyphens)"
+            ARG_TENANTS+=("$arg_val")
+            shift
+            ;;
         --verbose|-v)
             ARG_VERBOSE=true
             shift
@@ -162,6 +180,9 @@ if [ "$ARG_DB_ONLY" = true ] && [ "$ARG_NATS_ONLY" = true ]; then
 fi
 if [ "$ARG_DB_ONLY" = true ] && [ "${#ARG_TENANT_DBS[@]}" -gt 0 ]; then
     config_error "--tenant-db cannot be combined with --db-only"
+fi
+if [ "$ARG_DB_ONLY" = true ] && [ "${#ARG_TENANTS[@]}" -gt 0 ]; then
+    config_error "--tenant cannot be combined with --db-only"
 fi
 
 if [ "$ARG_EXPLICIT_CONFIG" = true ] && [[ "$ARG_CONFIG_FILE" != /* ]]; then
@@ -4729,18 +4750,44 @@ DOKKU_CONTAINER="${DOKKU_CONTAINER:-dokku}"
 if [ "$DB_ONLY" = true ]; then
     emit_info "tenants.dokku" "skipped Dokku tenant wiring checks (--db-only mode)"
 elif [ "$HAS_DOCKER" != true ]; then
-    emit_info "tenants.dokku" "Docker is unavailable; skipping tenant backend wiring and deployed container checks"
+    if [ "${#ARG_TENANTS[@]}" -gt 0 ]; then
+        mark_failure "FAIL" "tenants.dokku" "Docker is unavailable; cannot verify requested --tenant app(s)"
+    else
+        emit_info "tenants.dokku" "Docker is unavailable; skipping tenant backend wiring and deployed container checks"
+    fi
 elif [ "$DOCKER_DAEMON_REACHABLE" != true ]; then
-    emit_info "tenants.dokku" "Docker daemon is not reachable; skipping tenant backend wiring and deployed container checks"
+    if [ "${#ARG_TENANTS[@]}" -gt 0 ]; then
+        mark_failure "FAIL" "tenants.dokku" "Docker daemon is not reachable; cannot verify requested --tenant app(s)"
+    else
+        emit_info "tenants.dokku" "Docker daemon is not reachable; skipping tenant backend wiring and deployed container checks"
+    fi
 elif [ -z "$RUNNING_CONTAINER_NAMES" ] || ! printf '%s\n' "$RUNNING_CONTAINER_NAMES" | grep -qxF "$DOKKU_CONTAINER"; then
-    emit_info "tenants.dokku" "Dokku container '${DOKKU_CONTAINER}' is not running; skipping tenant backend wiring and deployed container checks"
+    if [ "${#ARG_TENANTS[@]}" -gt 0 ]; then
+        mark_failure "FAIL" "tenants.dokku" "Dokku container '${DOKKU_CONTAINER}' is not running; cannot verify requested --tenant app(s)"
+    else
+        emit_info "tenants.dokku" "Dokku container '${DOKKU_CONTAINER}' is not running; skipping tenant backend wiring and deployed container checks"
+    fi
 else
     backend_apps="$(
         docker exec "$DOKKU_CONTAINER" dokku apps:list 2>/dev/null |
             awk '/-backend$/ {print $1}' || true
     )"
+    if [ "${#ARG_TENANTS[@]}" -gt 0 ]; then
+        filtered_backend_apps=""
+        for req_t in "${ARG_TENANTS[@]}"; do
+            req_app="${req_t%-backend}-backend"
+            if printf '%s\n' "$backend_apps" | grep -qxF "$req_app"; then
+                if ! printf '%s\n' "$filtered_backend_apps" | grep -qxF "$req_app"; then
+                    filtered_backend_apps="${filtered_backend_apps}${filtered_backend_apps:+$'\n'}${req_app}"
+                fi
+            else
+                mark_failure "FAIL" "tenants.wiring.${req_app}" "requested Dokku backend app '${req_app}' was not found"
+            fi
+        done
+        backend_apps="$filtered_backend_apps"
+    fi
     if [ -z "$backend_apps" ]; then
-        emit_info "tenants.dokku" "Dokku is running, but no *-backend tenant apps were found"
+        [ "${#ARG_TENANTS[@]}" -gt 0 ] || emit_info "tenants.dokku" "Dokku is running, but no *-backend tenant apps were found"
     else
         stage6_default_nats_port="${ZATCA_NATS_PORT:-4222}"
         if [ "$DAEMON_ENABLED" != true ]; then
@@ -5017,7 +5064,12 @@ PY
                     else
                         emit_warn "tenants.wiring.${app_name}" "$tmsg"
                         tenant_short="${app_name%-backend}"
-                        add_next_step "Sync tenant '${tenant_short}' NATS/host-gateway wiring: bash scripts/deployctl.sh --config ${CONFIG_FILE} tenant update ${tenant_short} --restart"
+                        if [[ "$tmsg" == *NATS_* || "$tmsg" == *host-gateway* ]]; then
+                            add_next_step "Sync backend NATS/host-gateway wiring and restart affected running containers: bash scripts/deployctl.sh --config ${CONFIG_FILE} nats sync"
+                        fi
+                        if [[ "$tmsg" == *HOST=* || "$tmsg" == *DB_HOST=* || "$tmsg" == *DB_PORT=* ]]; then
+                            add_next_step "Sync tenant '${tenant_short}' DB wiring: bash scripts/deployctl.sh --config ${CONFIG_FILE} tenant update ${tenant_short} --restart"
+                        fi
                     fi
                 fi
 
@@ -5150,8 +5202,7 @@ PY
                     emit_pass "tenants.deployed.env.${app_name}" "deployed container '${app_cname}': ${live_env_msg}"
                 else
                     mark_failure "FAIL" "tenants.deployed.env.${app_name}" "deployed container '${app_cname}': ${live_env_msg}"
-                    tenant_short="${app_name%-backend}"
-                    add_next_step "Restart or redeploy '${app_name}' so running container '${app_cname}' loads updated NATS env and host-gateway mapping: bash scripts/deployctl.sh --config ${CONFIG_FILE} tenant update ${tenant_short} --restart"
+                    add_next_step "Sync backend NATS/host-gateway wiring and restart affected running containers: bash scripts/deployctl.sh --config ${CONFIG_FILE} nats sync"
                 fi
 
                 # Live NATS connection + JetStream + onboarding probe using deployed container's own live env & network path
@@ -5165,8 +5216,7 @@ PY
                         "deployed container '${app_cname}' cannot resolve NATS host '$(safe_display_value "$live_host")' (missing host.docker.internal mapping)"
                     emit_hint "tenants.deployed.nats.${app_name}" \
                         "Ensure --add-host=host.docker.internal:host-gateway is applied to Dokku app '${app_name}' and restart/redeploy it so the running container's /etc/hosts includes host.docker.internal."
-                    tenant_short="${app_name%-backend}"
-                    add_next_step "Apply host-gateway and restart '${app_name}': bash scripts/deployctl.sh --config ${CONFIG_FILE} tenant update ${tenant_short} --restart"
+                    add_next_step "Sync backend NATS/host-gateway wiring and restart affected running containers: bash scripts/deployctl.sh --config ${CONFIG_FILE} nats sync"
                     continue
                 fi
 
@@ -5273,15 +5323,13 @@ PY
                                         ;;
                                     auth_failed)
                                         emit_hint "tenants.deployed.nats.${app_name}" \
-                                            "NATS server rejected the live NATS_USER/NATS_PASSWORD inside running container '${app_cname}'. Restart/redeploy '${app_name}' after updating Dokku NATS credentials."
-                                        tenant_short="${app_name%-backend}"
-                                        add_next_step "Restart or redeploy '${app_name}' to sync its running container NATS credentials: bash scripts/deployctl.sh --config ${CONFIG_FILE} tenant update ${tenant_short} --restart"
+                                            "NATS server rejected the live NATS_USER/NATS_PASSWORD inside running container '${app_cname}'. Sync and restart '${app_name}' with updated Dokku NATS credentials."
+                                        add_next_step "Sync backend NATS/host-gateway wiring and restart affected running containers: bash scripts/deployctl.sh --config ${CONFIG_FILE} nats sync"
                                         ;;
                                     dns_failed)
                                         emit_hint "tenants.deployed.nats.${app_name}" \
                                             "Deployed container '${app_cname}' could not resolve '$(safe_display_value "$live_host")'. Confirm --add-host=host.docker.internal:host-gateway is applied and the container is restarted."
-                                        tenant_short="${app_name%-backend}"
-                                        add_next_step "Apply host-gateway and restart '${app_name}': bash scripts/deployctl.sh --config ${CONFIG_FILE} tenant update ${tenant_short} --restart"
+                                        add_next_step "Sync backend NATS/host-gateway wiring and restart affected running containers: bash scripts/deployctl.sh --config ${CONFIG_FILE} nats sync"
                                         ;;
                                 esac
                             fi

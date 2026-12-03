@@ -38,6 +38,7 @@ Areas:
 
   fleet status [flags]               Full health overview
   fleet sync <image> [flags]         Roll an image to tenants
+  fleet sync-nats [flags]            Sync backend NATS wiring/credentials across tenants
   fleet logs [flags]                 Aggregate logs
   fleet backup                       Back up every tenant
   fleet backups <list|prune>         Manage backups across the fleet
@@ -50,6 +51,7 @@ Areas:
   setup all|dokku|nats|verify|dev-tenant Bootstrap or verify server pieces
   verify [flags]                     Shortcut for full ZATCA/environment setup verification
   nats verify [flags]                Direct NATS, JetStream, onboarding & deployed container NATS check
+  nats sync [flags]                  Sync backend NATS wiring/credentials and restart affected backends
   db verify                          Check MySQL admin connectivity (Docker)
   db verify-zatca [flags]            Direct host-Bash MySQL verification for ZATCA credentials (no Docker)
   db migrate-master [flags]          Apply the ZATCA-owned master Goose artifact
@@ -79,7 +81,7 @@ need_arg() {
 
 script_accepts_config() {
     case "$1" in
-        auto-pull.sh|backup-tenant.sh|cleanup-broken-tenant.sh|create-tenant.sh|deploy-all.sh|health-zatca-daemon.sh|init-tenant-db.sh|list-tenants.sh|manage-backups.sh|migrate-zatca-master.sh|migration-status.sh|rebuild-zatca-daemon.sh|remove-tenant.sh|reload-zatca-daemon.sh|restore-tenant.sh|restart-stack.sh|rollback-tenant.sh|set-tenant-image.sh|setup-dev-tenant.sh|setup-nats.sh|setup-zatca-daemon.sh|setup.sh|status.sh|update-tenant.sh|verify-zatca-environment.sh|webhook-server.sh)
+        auto-pull.sh|backup-tenant.sh|cleanup-broken-tenant.sh|create-tenant.sh|deploy-all.sh|health-zatca-daemon.sh|init-tenant-db.sh|list-tenants.sh|manage-backups.sh|migrate-zatca-master.sh|migration-status.sh|rebuild-zatca-daemon.sh|remove-tenant.sh|reload-zatca-daemon.sh|restore-tenant.sh|restart-stack.sh|rollback-tenant.sh|set-tenant-image.sh|setup-dev-tenant.sh|setup-nats.sh|setup-zatca-daemon.sh|setup.sh|status.sh|sync-tenant-nats.sh|update-tenant.sh|verify-zatca-environment.sh|webhook-server.sh)
             return 0
             ;;
         *)
@@ -221,6 +223,9 @@ fleet_cmd() {
             local image="${1:-}"; need_arg "$image" "image"; shift
             run_script deploy-all.sh "$image" "$@"
             ;;
+        sync-nats|nats-sync|fix-nats)
+            run_script sync-tenant-nats.sh "$@"
+            ;;
         logs|log)
             run_script tail-logs.sh "$@"
             ;;
@@ -261,6 +266,9 @@ nats_cmd() {
     case "$verb" in
         verify|check|verify-zatca)
             run_script verify-zatca-environment.sh --nats-only "$@"
+            ;;
+        sync|fix|repair)
+            run_script sync-tenant-nats.sh "$@"
             ;;
         *) die "unknown nats command: $verb" ;;
     esac

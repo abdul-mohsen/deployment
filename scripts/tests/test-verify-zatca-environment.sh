@@ -2317,4 +2317,30 @@ not_contains "$OUTPUT" 'WRONG_OUT_OF_SCOPE_PASS' "out-of-scope deployed containe
 assert_no_secret_fixtures
 pass "container_netns (Tier 1), host_with_deployed_env (Tier 3), and TENANT_DB_PREFIX out-of-scope skip all work"
 
+# 37. Consolidated nats sync NEXT STEP and --tenant filtering (including missing tenant fail-closed)
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{"tenant_dev_acme":"valid_reject"}}'
+MOCK_DOCKER_PS='dokku\nzatca-daemon'
+MOCK_DEPLOYED_NATS_CONTAINER="zatca-daemon"
+MOCK_DEPLOYED_APP_CID="cid-acme-backend"
+MOCK_TENANT_NATS_USER="stale-user"
+MOCK_TENANT_NATS_PASS="STALE_DOKKU_PASS_FIXTURE"
+MOCK_TENANT_DBNAME="tenant_dev_acme"
+write_deployed_app_env "nats://host.docker.internal:${MOCK_NATS_PORT}" "stale-user" "STALE_LIVE_PASS_FIXTURE" "tenant_dev_acme"
+run_verify "--config=$TEST_ROOT/nats-only.env" --nats-only --tenant acme
+[ "$RUN_STATUS" -eq 1 ] || { cat "$OUTPUT" >&2; fail "drifted tenant with --tenant acme did not fail (status=$RUN_STATUS)"; }
+sync_step_count="$(grep -Fc 'deployctl.sh --config' "$OUTPUT" | tr -d '[:space:]')"
+[ "$sync_step_count" -eq 1 ] || { cat "$OUTPUT" >&2; fail "expected 1 deduplicated nats sync NEXT STEP across wiring+env+auth failures, got $sync_step_count"; }
+contains "$OUTPUT" 'nats sync' "Stage 6 NATS drift NEXT STEP did not recommend nats sync"
+not_contains "$OUTPUT" 'STALE_DOKKU_PASS_FIXTURE' "stale Dokku password leaked"
+not_contains "$OUTPUT" 'STALE_LIVE_PASS_FIXTURE' "stale live container password leaked"
+assert_no_secret_fixtures
+
+# --tenant missing fails closed
+run_verify "--config=$TEST_ROOT/nats-only.env" --nats-only --tenant missing-app
+[ "$RUN_STATUS" -eq 1 ] || { cat "$OUTPUT" >&2; fail "missing --tenant did not fail closed (status=$RUN_STATUS)"; }
+contains "$OUTPUT" "FAIL | tenants.wiring.missing-app-backend | requested Dokku backend app 'missing-app-backend' was not found" \
+    "missing --tenant did not emit clear FAIL"
+pass "Stage 6 deduplicates NATS drift NEXT STEP to deployctl nats sync and supports fail-closed --tenant filtering"
+
 printf '\nAll environment-verifier wrapper tests passed.\n'

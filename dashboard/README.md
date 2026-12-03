@@ -12,6 +12,10 @@ Argo-CD-inspired web UI for the Dokku tenants on this server.
   cleanup/deletion) with impact and confirmation cues
 - Durable activity history for tenant, app, and command operations
 - Command forms backed by `scripts/deployctl.sh` with streamed output
+- Built-in ZATCA/NATS actions: `sync-tenant-nats.sh` (`nats sync`) and
+  `verify-zatca-environment.sh` (`stack verify`) in the Scripts catalog, Fleet
+  header quick actions (`Sync NATS`, `Verify ZATCA`), and per-tenant Quick
+  links (`Sync NATS`, `Verify NATS`)
 - Command output and tenant activity panels show idle/running/success/failure
   states and retain the most recent 200 browser-side activity lines across
   refreshes (an interrupted run is shown as failed)
@@ -101,7 +105,11 @@ APP_IMAGE_VERSION_DEFAULT=dev
 Role-specific actions (database init, deploy, rollback, and image pinning)
 identify the backend or frontend target and may use a tag published only for
 that repository. The dashboard rejects missing or incompatible tags before
-starting a runner.
+starting a runner. Database init (`scripts/init-tenant-db.sh`) executes
+tenant-user MySQL queries via Docker (`mysql:8.0` with
+`--add-host=host.docker.internal:host-gateway`) to match Docker-subnet-only
+tenant grants (`usr_<tenant>@${MYSQL_TENANT_HOST}`), and fails closed if schema
+verification or seed role assignment queries fail.
 
 Use `TENANT_NAME_PREFIX` when dev and prod dashboards share one server or MySQL. Canonical formula: with `TENANT_NAME_PREFIX=dev-`, creating tenant `acme` creates Dokku apps `dev-acme-backend` / `dev-acme-frontend`, URL `dev-acme.<BASE_DOMAIN>`, and database `tenant_dev_acme` (hyphens become underscores). Use `TENANT_NAME_PREFIX=prod-` for prod so prod creates `tenant_prod_acme` instead. `dashboard/docker-compose.dev.yml` forwards `TENANT_NAME_PREFIX` when set in the host environment and falls back to `install.env` / `config.env` when unset. When `TENANT_NAME_PREFIX` (or an explicit `TENANT_DB_PREFIX=tenant_dev_` / `tenant_prod_`) is set in `config.env`, `zatca-daemon` automatically scopes tenant discovery to matching `db_name` rows in `zatca_master`. For two dashboards on one server, set `TENANT_NAME_PREFIX` in each dashboard's `dashboard.env` and either point each dashboard/daemon at its own `DEPLOY_CONFIG_FILE` or set `TENANT_DB_PREFIX` explicitly for the daemon.
 
@@ -112,12 +120,23 @@ back to a catalog placeholder.
 The per-tenant auto-redeploy toggle is persisted as
 `<TENANT_STATE_DIR>/<tenant>.json`. When `auto-pull.sh` runs on the host, mount
 the same directory into the dashboard container so a disabled tenant is not
-redeployed by the poller.
+redeployed by the poller. `auto-pull.sh`, `setup-dev-tenant.sh`, and
+`webhook-server.sh` accept `--config` / `--env-file` (failing closed if an
+explicit path is missing) and forward `--config` to their downstream script
+calls (`backup-tenant.sh`, `deploy-all.sh`, `create-tenant.sh`, and
+`set-tenant-image.sh`).
 
 Backup, restore, and tenant lifecycle commands run in sidecar containers. The
 `BACKUP_DIR` and `STORAGE_ROOT` host paths must be mounted into the dashboard
 container and be writable by the runner so file archives and restores persist
-on the server.
+on the server. Before executing `scripts/deployctl.sh`, the runner stages
+`scripts/`, `dashboard/docker-compose*.yml` into `/tmp/dep/dashboard/`, and
+`config.env`/`install.env` (stripping CRLF). Both `sync-tenant-nats.sh`
+(`nats sync`) and `verify-zatca-environment.sh` (`stack verify`) are available
+in the Scripts catalog, Fleet header quick actions, and per-tenant Quick links;
+ensure the runner image (`SCRIPT_RUNNER_IMAGE`) provides `python3` for
+`verify-zatca-environment.sh --nats-only` and post-sync verification, and a
+`mysql` CLI for `--db-only`.
 
 `BASE_DOMAIN` is a hostname only (for example, `ifritah.com`), and
 `PUBLIC_PROTOCOL` is the one scheme used for generated tenant/site links and

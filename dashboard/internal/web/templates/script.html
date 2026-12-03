@@ -212,26 +212,38 @@
     try { localStorage.setItem(STORE_KEY, JSON.stringify(data)); } catch (_) {}
   }
 
-  restoreSaved();
-
   function applyQueryPrefill() {
     const params = new URLSearchParams(window.location.search);
     const aliases = new Map([['tenant', ['_pos_name', 'tenant', 'name']]]);
+    let applied = false;
     params.forEach((value, key) => {
       for (const name of (aliases.get(key) || [key])) {
         const el = form.elements[name];
-        if (!el || el.type === 'hidden') continue;
-        if (el.type === 'checkbox') el.checked = value === '1' || value === 'true';
-        else el.value = value;
+        if (!el || el.type === 'password' || el.type === 'hidden') continue;
+        if (el.type === 'checkbox') {
+          el.checked = value === '1' || value === 'true';
+          applied = true;
+        } else if (value !== '') {
+          el.value = value;
+          applied = true;
+        }
       }
-      if (key === 'image_version') {
+      if (key === 'image_version' && value !== '') {
         for (const name of ['backend_image_version', 'frontend_image_version']) {
-          if (!params.has(name) && form.elements[name]) form.elements[name].value = value;
+          const target = form.elements[name];
+          if (!params.has(name) && target && target.type !== 'password' && target.type !== 'hidden') {
+            target.value = value;
+            applied = true;
+          }
         }
       }
     });
+    return applied;
   }
-  applyQueryPrefill();
+
+  if (!applyQueryPrefill()) {
+    restoreSaved();
+  }
 
   // Populate every component selector from Docker Hub live tags. The legacy
   // image_version field remains supported for callers that select one pair.

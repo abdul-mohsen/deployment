@@ -112,4 +112,36 @@ assert_eq "$(auto_pull_digest_read_for_tenant frontend dev dev "$legacy_dir")" "
 PASS "legacy state remains compatible"
 
 echo
+echo "=== custom --config forwarding ==="
+CUSTOM_CFG="$TEST_DIR/custom.env"
+CUSTOM_STATE="$TEST_DIR/custom-state"
+CUSTOM_DEPLOY_ARGS="$TEST_DIR/custom-deploy.args"
+mkdir -p "$CUSTOM_STATE"
+cat > "$CUSTOM_CFG" <<CFG
+WEBHOOK_SECRET=custom-secret
+TENANT_NAME_PREFIX=stage
+AUTO_PULL_STATE_DIR=$CUSTOM_STATE
+CFG
+
+custom_body='{"type":"backend","image":"repo/api:dev","tenant":"acme"}'
+custom_response="$(
+    printf 'POST /deploy HTTP/1.1\r\nAuthorization: Bearer custom-secret\r\nContent-Length: %s\r\n\r\n%s' \
+        "${#custom_body}" "$custom_body" |
+        WEBHOOK_SERVER_TEST_MODE=1 \
+        WEBHOOK_LOG_FILE="$TEST_DIR/webhook-custom.log" \
+        WEBHOOK_DEPLOY_SCRIPT="$BIN_DIR/deploy-stub.sh" \
+        DEPLOY_ARGS_FILE="$CUSTOM_DEPLOY_ARGS" \
+        PATH="$BIN_DIR:$PATH" \
+        bash -c 'source "$1" --config "$2"; handle_request' bash "$TEST_DIR/webhook-server.sh" "$CUSTOM_CFG"
+)"
+assert_contains "$custom_response" "200 OK" "custom-config webhook did not succeed"
+assert_eq "$(cat "$CUSTOM_DEPLOY_ARGS")" \
+    "repo/api:dev --type backend --tenant stage-acme --config $CUSTOM_CFG" \
+    "custom-config webhook did not forward --config to deploy script"
+if WEBHOOK_SERVER_TEST_MODE=1 bash "$TEST_DIR/webhook-server.sh" --config "$TEST_DIR/missing.env" >/dev/null 2>&1; then
+    FAIL "webhook-server.sh accepted a missing explicit --config file"
+fi
+PASS "webhook forwards --config when config file exists and rejects missing explicit --config"
+
+echo
 echo "All webhook reconciliation tests passed."

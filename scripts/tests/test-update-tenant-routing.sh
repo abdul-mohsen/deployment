@@ -97,4 +97,26 @@ if grep -Fq 'dokku ps:restart old-backend' "$DOCKER_LOG"; then
     fail "restart-only update restarted instead of rebuilding after adding a new Docker option"
 fi
 
-pass "tenant update repairs routing and rebuilds an existing backend to apply new host options"
+{
+    : > "$DOCKER_LOG"
+    bash scripts/update-tenant.sh old --env FOO=bar --config "$tmpdir/config.env" >/dev/null
+}
+grep -Fq 'docker-options:add old-backend deploy --add-host=host.docker.internal:host-gateway' "$DOCKER_LOG" \
+    || fail "--env update did not ensure deploy host-gateway option on old-backend"
+grep -Fq 'docker-options:add old-backend run --add-host=host.docker.internal:host-gateway' "$DOCKER_LOG" \
+    || fail "--env update did not ensure run host-gateway option on old-backend"
+grep -Fq 'dokku config:set --no-restart old-backend FOO=bar' "$DOCKER_LOG" \
+    || fail "--env update did not set FOO=bar on old-backend"
+if grep -Fq 'dokku ps:rebuild old-backend' "$DOCKER_LOG"; then
+    fail "--env update unexpectedly rebuilt old-backend without --restart/--scale"
+fi
+
+{
+    : > "$DOCKER_LOG"
+    bash scripts/update-tenant.sh old --routing-only --config "$tmpdir/config.env" >/dev/null
+}
+if grep -Fq 'docker-options:' "$DOCKER_LOG"; then
+    fail "--routing-only update unexpectedly touched backend docker-options"
+fi
+
+pass "tenant update repairs routing, ensures host-gateway on --env updates, and rebuilds an existing backend to apply new host options"

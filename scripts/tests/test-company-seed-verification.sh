@@ -17,11 +17,28 @@ cat > "$BIN/mysql" <<'STUB'
 #!/usr/bin/env bash
 args="$*"
 input="$(cat || true)"
-printf 'ARGS=%s\n' "$args" >> "${STUB_MYSQL_LOG:?}"
+via="host"
+[ "${STUB_VIA_DOCKER:-0}" = "1" ] && via="docker"
+printf 'VIA=%s ARGS=%s\n' "$via" "$args" >> "${STUB_MYSQL_LOG:?}"
 
 if [[ "$args $input" == *"SELECT IFNULL(tenant_key, '') FROM tenant"* ]]; then
     printf '%s\n' "${STUB_REGISTRY_KEY:-anime-tenant-key}"
     exit 0
+fi
+
+if [[ "$args $input" == *"information_schema.tables"* ]]; then
+    case "${STUB_SCHEMA_CHECK_MODE:-ok}" in
+        ok) exit 0 ;;
+        fail)
+            echo "ERROR 1045 (28000): Access denied for user 'usr_anime'@'localhost' (using password: YES)" >&2
+            exit 1
+            ;;
+        missing)
+            printf 'company\nstore\n'
+            exit 0
+            ;;
+        *) echo "unknown schema check fixture" >&2; exit 2 ;;
+    esac
 fi
 
 if [[ "$args $input" == *"SELECT tenant_key FROM company ORDER BY id LIMIT 1"* ]]; then
@@ -61,6 +78,25 @@ if [[ "$input" == *"INSERT INTO company"* ]]; then
         exit 1
     fi
     : > "${STUB_SEED_WRITTEN:?}"
+    exit 0
+fi
+
+if [[ "$args $input" == *"SELECT id FROM \`user\` WHERE username="* ]]; then
+    if [ "${STUB_USER_LOOKUP_FAIL:-0}" = "1" ]; then
+        echo "ERROR 1045 (28000): simulated seed user lookup failure" >&2
+        exit 1
+    fi
+    printf '%s\n' "${STUB_USER_ID:-42}"
+    exit 0
+fi
+
+if [[ "$input" == *"INSERT INTO user_permission"* ]]; then
+    printf 'USER_ROLE_UPDATE\n' >> "${STUB_MYSQL_LOG:?}"
+    if [ "${STUB_USER_ROLE_UPDATE_FAIL:-0}" = "1" ]; then
+        echo "ERROR 1045 (28000): simulated seed user role update failure" >&2
+        exit 1
+    fi
+    exit 0
 fi
 
 exit 0
@@ -71,8 +107,31 @@ cat > "$BIN/docker" <<'STUB'
 args=("$@")
 for index in "${!args[@]}"; do
     if [ "${args[$index]}" = "mysql:8.0" ]; then
+        argv_has_mysql_pwd_value="no"
+        argv_has_tenant_secret="no"
+        env_matches_tenant_pwd="no"
+        expected_tenant_pwd="${STUB_BACKEND_DB_PASSWORD-tenant-password-marker}"
+        if [ -n "$expected_tenant_pwd" ] && [ "${MYSQL_PWD:-}" = "$expected_tenant_pwd" ]; then
+            env_matches_tenant_pwd="yes"
+        fi
+        sanitized=()
+        for arg in "${args[@]}"; do
+            if [ -n "$expected_tenant_pwd" ] && [[ "$arg" == *"$expected_tenant_pwd"* ]]; then
+                argv_has_tenant_secret="yes"
+            fi
+            case "$arg" in
+                MYSQL_PWD=*)
+                    argv_has_mysql_pwd_value="yes"
+                    sanitized+=("MYSQL_PWD=<redacted>")
+                    ;;
+                *) sanitized+=("$arg") ;;
+            esac
+        done
+        printf 'DOCKER_MYSQL ENV_TENANT_PWD=%s ARGV_PWD_VALUE=%s ARGV_TENANT_SECRET=%s %s\n' \
+            "$env_matches_tenant_pwd" "$argv_has_mysql_pwd_value" "$argv_has_tenant_secret" "${sanitized[*]}" \
+            >> "${STUB_DOCKER_LOG:?}"
         mysql_args=("${args[@]:$((index + 2))}")
-        exec "$(command -v mysql)" "${mysql_args[@]}"
+        STUB_VIA_DOCKER=1 exec "$(command -v mysql)" "${mysql_args[@]}"
     fi
 done
 
@@ -93,12 +152,16 @@ case "$*" in
             DB_PORT) printf '%s\n' "${STUB_BACKEND_DB_PORT:-3306}" ;;
             DB_NAME) printf '%s\n' "${STUB_BACKEND_DB_NAME:-tenant_anime}" ;;
             DBUSER|DB_USER) printf '%s\n' "usr_anime" ;;
-            PASSWORD|DB_PASSWORD) printf '%s\n' "tenant-password-marker" ;;
+            PASSWORD|DB_PASSWORD) printf '%s\n' "${STUB_BACKEND_DB_PASSWORD-tenant-password-marker}" ;;
             *) exit 0 ;;
         esac
         ;;
     *"--entrypoint /app/migrate"*)
         printf 'GOOSE\n' >> "${STUB_DOCKER_LOG:?}"
+        ;;
+    *"curlimages/curl:"*)
+        printf 'REGISTER\n' >> "${STUB_DOCKER_LOG:?}"
+        printf '{"ok":true}\n%s\n' "${STUB_REGISTER_HTTP_STATUS:-201}"
         ;;
     *)
         printf 'DOCKER %s\n' "$*" >> "${STUB_DOCKER_LOG:?}"
@@ -133,31 +196,58 @@ run_init() {
     local mode="${1:---seed-only}"
     shift || true
     reset_logs
-    env \
-        MYSQL_CLIENT_MODE=host \
-        LOG_DIR="$TEST_DIR/logs" \
-        STUB_MYSQL_LOG="$TEST_DIR/mysql.log" \
-        STUB_DOCKER_LOG="$TEST_DIR/docker.log" \
-        STUB_ROW_READ_COUNT="$TEST_DIR/company-row-reads" \
-        STUB_SEED_WRITTEN="$TEST_DIR/company-seed-written" \
-        MYSQL_CLIENT_MODE="${STUB_MYSQL_CLIENT_MODE:-host}" \
-        STUB_SEED_FAIL="${STUB_SEED_FAIL:-0}" \
-        STUB_COMPANY_ROW_MODE="${STUB_COMPANY_ROW_MODE:-valid}" \
-        STUB_BACKEND_HOST="${STUB_BACKEND_HOST:-host.docker.internal:3306}" \
-        STUB_BACKEND_DBNAME="${STUB_BACKEND_DBNAME:-tenant_anime}" \
-        STUB_BACKEND_DB_HOST="${STUB_BACKEND_DB_HOST:-host.docker.internal}" \
-        STUB_BACKEND_DB_PORT="${STUB_BACKEND_DB_PORT:-3306}" \
-        STUB_BACKEND_DB_NAME="${STUB_BACKEND_DB_NAME:-tenant_anime}" \
-        PATH="$BIN:$PATH" \
-        bash scripts/init-tenant-db.sh anime "$mode" --config "$CONFIG" "$@" \
+    local cfg="${STUB_CONFIG_FILE:-$CONFIG}"
+    local -a env_args=(
+        LOG_DIR="$TEST_DIR/logs"
+        STUB_MYSQL_LOG="$TEST_DIR/mysql.log"
+        STUB_DOCKER_LOG="$TEST_DIR/docker.log"
+        STUB_ROW_READ_COUNT="$TEST_DIR/company-row-reads"
+        STUB_SEED_WRITTEN="$TEST_DIR/company-seed-written"
+        MYSQL_CLIENT_MODE="${STUB_MYSQL_CLIENT_MODE:-host}"
+        STUB_SEED_FAIL="${STUB_SEED_FAIL:-0}"
+        STUB_SCHEMA_CHECK_MODE="${STUB_SCHEMA_CHECK_MODE:-ok}"
+        STUB_USER_LOOKUP_FAIL="${STUB_USER_LOOKUP_FAIL:-0}"
+        STUB_USER_ROLE_UPDATE_FAIL="${STUB_USER_ROLE_UPDATE_FAIL:-0}"
+        STUB_USER_ID="${STUB_USER_ID:-42}"
+        STUB_REGISTER_HTTP_STATUS="${STUB_REGISTER_HTTP_STATUS:-201}"
+        STUB_COMPANY_ROW_MODE="${STUB_COMPANY_ROW_MODE:-valid}"
+        STUB_BACKEND_HOST="${STUB_BACKEND_HOST:-host.docker.internal:3306}"
+        STUB_BACKEND_DBNAME="${STUB_BACKEND_DBNAME:-tenant_anime}"
+        STUB_BACKEND_DB_HOST="${STUB_BACKEND_DB_HOST:-host.docker.internal}"
+        STUB_BACKEND_DB_PORT="${STUB_BACKEND_DB_PORT:-3306}"
+        STUB_BACKEND_DB_NAME="${STUB_BACKEND_DB_NAME:-tenant_anime}"
+        PATH="$BIN:$PATH"
+    )
+    if [ "${STUB_BACKEND_DB_PASSWORD+set}" = "set" ]; then
+        env_args+=(STUB_BACKEND_DB_PASSWORD="$STUB_BACKEND_DB_PASSWORD")
+    fi
+    env "${env_args[@]}" \
+        bash scripts/init-tenant-db.sh anime "$mode" --config "$cfg" "$@" \
         >"$TEST_DIR/output" 2>&1
 }
 
 assert_no_secret_output() {
     if grep -Fq 'admin-password-marker' "$TEST_DIR/output" ||
-        grep -Fq 'tenant-password-marker' "$TEST_DIR/output"; then
-        fail "database credential leaked in initializer output"
+        grep -Fq 'tenant-password-marker' "$TEST_DIR/output" ||
+        grep -Fq 'adminpass123' "$TEST_DIR/output"; then
+        fail "database or seed credential leaked in initializer output"
     fi
+}
+
+assert_tenant_mysql_used_docker() {
+    local expected_host="${1:-host.docker.internal}"
+    if grep -Eq '^VIA=host .*-u usr_anime([[:space:]]|$)' "$TEST_DIR/mysql.log"; then
+        cat "$TEST_DIR/mysql.log"
+        fail "run_tenant_mysql unexpectedly used host mysql CLI for tenant user"
+    fi
+    if grep -Eq '^DOCKER_MYSQL .*(ARGV_PWD_VALUE=yes|ARGV_TENANT_SECRET=yes|ENV_TENANT_PWD=no).* -u usr_anime([[:space:]]|$)' "$TEST_DIR/docker.log"; then
+        cat "$TEST_DIR/docker.log"
+        fail "run_tenant_mysql exposed password in docker argv or failed to pass MYSQL_PWD via environment"
+    fi
+    grep -Fq "DOCKER_MYSQL ENV_TENANT_PWD=yes ARGV_PWD_VALUE=no ARGV_TENANT_SECRET=no run --rm -i --add-host=host.docker.internal:host-gateway -e MYSQL_PWD mysql:8.0 mysql --protocol=TCP -h ${expected_host} -P 3306 -u usr_anime --connect-timeout=5 tenant_anime" "$TEST_DIR/docker.log" || {
+        cat "$TEST_DIR/docker.log"
+        fail "run_tenant_mysql did not use Docker mysql:8.0 with -e MYSQL_PWD (env-only), --add-host=host.docker.internal:host-gateway, and -h ${expected_host}"
+    }
 }
 
 assert_no_destructive_recovery() {
@@ -179,8 +269,66 @@ grep -Fq -- '--connect-timeout=5' "$TEST_DIR/mysql.log" ||
     fail "initializer MySQL clients did not set a five-second connection timeout"
 grep -q 'COMPANY_SEED' "$TEST_DIR/mysql.log" ||
     fail "company seed SQL was not run"
+assert_tenant_mysql_used_docker host.docker.internal
 assert_no_secret_output
-pass "seeded company row and tenant identity are verified"
+pass "seeded company row and tenant identity are verified (tenant SQL via Docker even with MYSQL_CLIENT_MODE=host)"
+
+echo
+echo "=== tenant MySQL uses Docker when MYSQL_CLIENT_MODE=auto and host mysql is on PATH ==="
+if ! STUB_MYSQL_CLIENT_MODE=auto STUB_COMPANY_ROW_MODE=valid run_init --seed-only; then
+    cat "$TEST_DIR/output"
+    fail "MYSQL_CLIENT_MODE=auto seed should succeed"
+fi
+grep -q 'Company seed verified' "$TEST_DIR/output" ||
+    fail "MYSQL_CLIENT_MODE=auto did not report row verification"
+grep -q 'Tenant DB initialization complete' "$TEST_DIR/output" ||
+    fail "MYSQL_CLIENT_MODE=auto did not complete initialization"
+assert_tenant_mysql_used_docker host.docker.internal
+assert_no_secret_output
+pass "tenant MySQL uses Docker mysql:8.0 when MYSQL_CLIENT_MODE=auto and host mysql is on PATH"
+
+echo
+echo "=== remote non-loopback tenant DB host is preserved in Docker MySQL calls ==="
+REMOTE_CONFIG="$TEST_DIR/config-remote.env"
+cat > "$REMOTE_CONFIG" <<EOF
+BASE_DOMAIN=example.test
+DOKKU_PORT=8080
+MYSQL_ROOT_PASSWORD=admin-password-marker
+MYSQL_HOST=db.remote.example
+MYSQL_PORT=3306
+MYSQL_MASTER_DB=zatca_master
+DB_HOST=db.remote.example
+DB_PORT=3306
+LOG_DIR=$TEST_DIR/logs
+EOF
+if ! STUB_CONFIG_FILE="$REMOTE_CONFIG" \
+    STUB_BACKEND_HOST=db.remote.example:3306 \
+    STUB_BACKEND_DB_HOST=db.remote.example \
+    STUB_MYSQL_CLIENT_MODE=host \
+    STUB_COMPANY_ROW_MODE=valid \
+    run_init --seed-only; then
+    cat "$TEST_DIR/output"
+    fail "remote non-loopback DB host should succeed"
+fi
+assert_tenant_mysql_used_docker db.remote.example
+assert_no_secret_output
+pass "remote non-loopback DB host is preserved by mysql_host_for_container"
+
+echo
+echo "=== missing tenant DB password fails closed before invoking Docker MySQL ==="
+if STUB_BACKEND_DB_PASSWORD="" STUB_COMPANY_ROW_MODE=valid run_init --seed-only; then
+    fail "missing tenant DB password was accepted"
+fi
+grep -qi 'Tenant DB password is missing' "$TEST_DIR/output" || {
+    cat "$TEST_DIR/output"
+    fail "missing tenant DB password was not reported"
+}
+! grep -q 'Tenant DB initialization complete' "$TEST_DIR/output" ||
+    fail "initializer reported completion without tenant DB password"
+! grep -q 'DOCKER_MYSQL' "$TEST_DIR/docker.log" ||
+    fail "missing tenant DB password still invoked Docker MySQL"
+assert_no_secret_output
+pass "missing tenant DB password fails closed"
 
 echo
 echo "=== dry-run does not report initialization as verified ==="
@@ -206,6 +354,7 @@ grep -Fq -- '--connect-timeout=5' "$TEST_DIR/mysql.log" ||
     fail "Docker MySQL helper did not set a five-second connection timeout"
 grep -q 'Company seed verified' "$TEST_DIR/output" ||
     fail "Docker MySQL helper did not read back the company seed"
+assert_tenant_mysql_used_docker host.docker.internal
 assert_no_secret_output
 pass "Docker MySQL helper uses a bounded connection and verifies the row"
 
@@ -217,12 +366,115 @@ if ! STUB_COMPANY_ROW_MODE=valid run_init --schema-only --backend-image example/
 fi
 grep -q 'GOOSE' "$TEST_DIR/docker.log" ||
     fail "schema-only initialization did not run backend migrations"
+grep -q 'Tenant schema verified' "$TEST_DIR/output" ||
+    fail "schema-only initialization did not verify required base tables"
 grep -q 'Company seed verified' "$TEST_DIR/output" ||
     fail "schema-only initialization did not verify the company row"
 grep -q 'Tenant DB initialization complete' "$TEST_DIR/output" ||
     fail "schema-only initialization did not finish after successful verification"
+assert_tenant_mysql_used_docker host.docker.internal
 assert_no_secret_output
 pass "schema-only path verifies the row after migrations"
+
+echo
+echo "=== validate_tenant_schema fails closed when run_tenant_mysql exits non-zero ==="
+if STUB_SCHEMA_CHECK_MODE=fail STUB_COMPANY_ROW_MODE=valid \
+    run_init --schema-only --backend-image example/api:dev; then
+    cat "$TEST_DIR/output"
+    fail "validate_tenant_schema accepted a non-zero run_tenant_mysql exit"
+fi
+grep -q 'Failed to verify required base tables in tenant_anime' "$TEST_DIR/output" || {
+    cat "$TEST_DIR/output"
+    fail "validate_tenant_schema did not report query failure"
+}
+! grep -q 'Tenant schema verified' "$TEST_DIR/output" ||
+    fail "validate_tenant_schema falsely logged Tenant schema verified on query error"
+! grep -q 'Tenant DB initialization complete' "$TEST_DIR/output" ||
+    fail "initializer reported completion after schema validation query error"
+! grep -q 'COMPANY_SEED' "$TEST_DIR/mysql.log" ||
+    fail "initializer proceeded to company seed after schema validation query error"
+assert_tenant_mysql_used_docker host.docker.internal
+assert_no_secret_output
+assert_no_destructive_recovery
+pass "validate_tenant_schema fails closed on run_tenant_mysql error"
+
+echo
+echo "=== validate_tenant_schema fails closed when required base tables are missing ==="
+if STUB_SCHEMA_CHECK_MODE=missing STUB_COMPANY_ROW_MODE=valid \
+    run_init --schema-only --backend-image example/api:dev; then
+    cat "$TEST_DIR/output"
+    fail "validate_tenant_schema accepted missing required base tables"
+fi
+grep -q 'missing required tables: company,store' "$TEST_DIR/output" || {
+    cat "$TEST_DIR/output"
+    fail "validate_tenant_schema did not list missing required tables"
+}
+! grep -q 'Tenant schema verified' "$TEST_DIR/output" ||
+    fail "validate_tenant_schema falsely logged Tenant schema verified when tables are missing"
+! grep -q 'Tenant DB initialization complete' "$TEST_DIR/output" ||
+    fail "initializer reported completion with missing required base tables"
+! grep -q 'COMPANY_SEED' "$TEST_DIR/mysql.log" ||
+    fail "initializer proceeded to company seed with missing required base tables"
+assert_no_secret_output
+assert_no_destructive_recovery
+pass "validate_tenant_schema fails closed when required base tables are missing"
+
+echo
+echo "=== set_user_role / seed_users fails closed when user lookup fails ==="
+if STUB_COMPANY_ROW_MODE=valid STUB_USER_LOOKUP_FAIL=1 \
+    run_init --seed-only --env ADMIN_USER=admin --env ADMIN_PASSWORD=adminpass123; then
+    cat "$TEST_DIR/output"
+    fail "seed_users accepted a failed user lookup in set_user_role"
+fi
+grep -q "Failed to look up seed user 'admin' in tenant_anime" "$TEST_DIR/output" || {
+    cat "$TEST_DIR/output"
+    fail "set_user_role did not report user lookup failure"
+}
+! grep -q 'USER_ROLE_UPDATE' "$TEST_DIR/mysql.log" ||
+    fail "set_user_role attempted role update after lookup failure"
+! grep -q 'Tenant DB initialization complete' "$TEST_DIR/output" ||
+    fail "initializer reported completion after seed user lookup failure"
+assert_tenant_mysql_used_docker host.docker.internal
+assert_no_secret_output
+assert_no_destructive_recovery
+pass "set_user_role fails closed on user lookup failure"
+
+echo
+echo "=== set_user_role / seed_users fails closed when role/permission update fails ==="
+if STUB_COMPANY_ROW_MODE=valid STUB_USER_ROLE_UPDATE_FAIL=1 \
+    run_init --seed-only --env ADMIN_USER=admin --env ADMIN_PASSWORD=adminpass123; then
+    cat "$TEST_DIR/output"
+    fail "seed_users accepted a failed role/permission update in set_user_role"
+fi
+grep -q 'USER_ROLE_UPDATE' "$TEST_DIR/mysql.log" ||
+    fail "regression test did not reach the set_user_role UPDATE statement"
+grep -q "Failed to update role and permissions for seed user 'admin' in tenant_anime" "$TEST_DIR/output" || {
+    cat "$TEST_DIR/output"
+    fail "set_user_role did not report role/permission update failure"
+}
+! grep -q 'Tenant DB initialization complete' "$TEST_DIR/output" ||
+    fail "initializer reported completion after set_user_role update failure"
+assert_tenant_mysql_used_docker host.docker.internal
+assert_no_secret_output
+assert_no_destructive_recovery
+pass "set_user_role / seed_users fails closed on role update failure"
+
+echo
+echo "=== set_user_role / seed_users succeeds via Docker MySQL ==="
+if ! STUB_COMPANY_ROW_MODE=valid \
+    run_init --seed-only --env ADMIN_USER=admin --env ADMIN_PASSWORD=adminpass123; then
+    cat "$TEST_DIR/output"
+    fail "seed_users happy path should succeed"
+fi
+grep -q 'REGISTER' "$TEST_DIR/docker.log" ||
+    fail "seed_users did not register admin user"
+grep -q 'USER_ROLE_UPDATE' "$TEST_DIR/mysql.log" ||
+    fail "seed_users did not update admin role and permissions"
+grep -q 'Tenant DB initialization complete' "$TEST_DIR/output" ||
+    fail "seed_users did not report completion on success"
+assert_tenant_mysql_used_docker host.docker.internal
+assert_no_secret_output
+pass "set_user_role / seed_users succeeds via Docker MySQL"
 
 echo
 echo "=== failed company seed stops initialization ==="

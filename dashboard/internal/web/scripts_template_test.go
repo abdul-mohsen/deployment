@@ -64,12 +64,12 @@ func TestScriptsTemplateGroupsCommandsByOperatorIntent(t *testing.T) {
 		{
 			id:    "read-only-status",
 			title: "Read-only / status",
-			slug:  []string{"status", "list-tenants", "migration-status", "tail-logs", "verify-mysql", "discover-dokku-nginx", "watch-dokku-traffic"},
+			slug:  []string{"status", "list-tenants", "migration-status", "tail-logs", "verify-mysql", "verify-zatca-environment", "discover-dokku-nginx", "watch-dokku-traffic"},
 		},
 		{
 			id:    "deployment-lifecycle",
 			title: "Deployment / lifecycle",
-			slug:  []string{"create-tenant", "init-tenant-db", "migrate-zatca-master", "deploy-all", "rollback-tenant", "set-tenant-image", "update-tenant", "fix-dokku-hostname", "setup-nats", "setup-zatca-daemon", "health-zatca-daemon", "reload-zatca-daemon", "auto-pull", "setup-dev-tenant"},
+			slug:  []string{"create-tenant", "init-tenant-db", "migrate-zatca-master", "deploy-all", "rollback-tenant", "set-tenant-image", "update-tenant", "fix-dokku-hostname", "setup-nats", "sync-tenant-nats", "setup-zatca-daemon", "health-zatca-daemon", "reload-zatca-daemon", "auto-pull", "setup-dev-tenant"},
 		},
 		{
 			id:    "backup-restore",

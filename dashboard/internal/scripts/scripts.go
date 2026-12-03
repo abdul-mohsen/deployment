@@ -389,10 +389,14 @@ func (s Script) ControlCommand() string {
 		return "tenant logs"
 	case "verify-mysql":
 		return "db verify"
+	case "verify-zatca-environment":
+		return "stack verify"
 	case "fix-dokku-hostname":
 		return "dokku fix-hostname"
 	case "setup-nats":
 		return "setup nats"
+	case "sync-tenant-nats":
+		return "nats sync"
 	case "setup-zatca-daemon":
 		return "setup zatca-daemon"
 	case "health-zatca-daemon":
@@ -433,7 +437,7 @@ type CommandGroup struct {
 func (s Script) GroupID() string {
 	switch s.Slug() {
 	case "status", "list-tenants", "migration-status", "tail-logs", "verify-mysql",
-		"discover-dokku-nginx", "watch-dokku-traffic":
+		"verify-zatca-environment", "discover-dokku-nginx", "watch-dokku-traffic":
 		return commandGroupReadOnlyStatus
 	case "backup-tenant", "manage-backups", "restore-tenant":
 		return commandGroupBackupRestore
@@ -460,7 +464,7 @@ func (s Script) Group() string {
 func (s Script) ImpactClass() string {
 	switch s.Slug() {
 	case "status", "list-tenants", "migration-status", "tail-logs", "verify-mysql",
-		"discover-dokku-nginx", "watch-dokku-traffic":
+		"verify-zatca-environment", "discover-dokku-nginx", "watch-dokku-traffic":
 		return "read-only"
 	case "remove-tenant", "cleanup-broken-tenant", "cleanup-old-files", "restore-tenant":
 		return "destructive"
@@ -780,12 +784,47 @@ func Catalog() []Script {
 			Name: "verify-mysql.sh", Title: "Verify MySQL", Summary: "Sanity-check the admin connection from a container.",
 		},
 		{
+			Name: "verify-zatca-environment.sh", Title: "Verify ZATCA environment",
+			Summary: "Read-only verification of ZATCA config, Compose daemon parity, MySQL, NATS/JetStream, and Dokku tenant wiring.",
+			Fields: []Field{
+				{Name: "tenant", Label: "Tenant (optional)", Flag: "--tenant", Type: "text", Placeholder: "acme (optional)",
+					Help: "Limit Stage 6 Dokku wiring and deployed container NATS checks to one tenant. Cannot be combined with DB only."},
+				{Name: "tenant_db", Label: "Tenant DB (optional)", Flag: "--tenant-db", Type: "text", Placeholder: "tenant_dev_acme (optional)",
+					Help: "Probe the live ZATCA onboarding responder on control.zatca.onboard.<DB_NAME>.*. Cannot be combined with DB only."},
+				{Name: "nats_only", Label: "NATS only", Flag: "--nats-only", Type: "checkbox", Boolean: true,
+					Help: "Direct NATS, JetStream, onboarding responder, and deployed backend container NATS checks (skips MySQL and Compose). Cannot be combined with DB only."},
+				{Name: "db_only", Label: "DB only", Flag: "--db-only", Type: "checkbox", Boolean: true,
+					Help: "Direct MySQL verification only (zero Docker calls). Cannot be combined with NATS only, Tenant, or Tenant DB."},
+				{Name: "verbose", Label: "Verbose output", Flag: "--verbose", Type: "checkbox", Boolean: true,
+					Help: "Include full non-secret mapped daemon env table, matching drift details, grant lines, and deeper logs."},
+			},
+		},
+		{
 			Name: "fix-dokku-hostname.sh", Title: "Fix Dokku hostname",
 			Summary: "Silence the 'sudo: unable to resolve host' warning.",
 		},
 		{
 			Name: "setup-nats.sh", Title: "Setup NATS",
 			Summary: "Run a NATS JetStream server on the host (idempotent). Backends connect via host.docker.internal:4222.",
+		},
+		{
+			Name: "sync-tenant-nats.sh", Title: "Sync tenant NATS",
+			Summary: "Sync NATS_URL, credentials, and host-gateway across Dokku backend apps, restart affected running backends, and verify live connectivity.",
+			Danger:  true,
+			Fields: []Field{
+				{Name: "tenant", Label: "Tenant (optional)", Flag: "--tenant", Type: "text", Placeholder: "acme (leave blank for all)",
+					Help: "Sync a single tenant (accepts <name> or <name>-backend). Leave blank to sync all in-scope backend apps."},
+				{Name: "dry_run", Label: "Dry run", Flag: "--dry-run", Type: "checkbox", Boolean: true,
+					Help: "Inspect NATS drift and print planned actions without changing Dokku config, docker options, or containers."},
+				{Name: "include_stopped", Label: "Include stopped apps", Flag: "--include-stopped", Type: "checkbox", Boolean: true,
+					Help: "Also start/restart stopped backend apps that needed NATS or host-gateway updates. Cannot be combined with No restart."},
+				{Name: "no_restart", Label: "No restart", Flag: "--no-restart", Type: "checkbox", Boolean: true,
+					Help: "Update Dokku config and host-gateway options only; skip container restarts/rebuilds and live verification."},
+				{Name: "force_restart", Label: "Force restart", Flag: "--force-restart", Type: "checkbox", Boolean: true,
+					Help: "Restart/rebuild target running backend containers even when Dokku config and live container env already match. Cannot be combined with No restart."},
+				{Name: "no_verify", Label: "Skip live verification", Flag: "--no-verify", Type: "checkbox", Boolean: true,
+					Help: "Skip automatic post-sync verify-zatca-environment.sh --nats-only verification."},
+			},
 		},
 		{
 			Name: "setup-zatca-daemon.sh", Title: "Setup ZATCA daemon",
@@ -983,6 +1022,38 @@ func (r *Runner) RunCapture(ctx context.Context, scriptName string, argv []strin
 	return output.String(), err
 }
 
+const runnerStageCommand = `
+set -e
+mkdir -p /tmp/dep
+cp -r /opt/deployment/scripts /tmp/dep/
+if [ -d /opt/deployment/dashboard ]; then
+  mkdir -p /tmp/dep/dashboard
+  cp /opt/deployment/dashboard/docker-compose*.yml /tmp/dep/dashboard/ 2>/dev/null || true
+fi
+[ -f /opt/deployment/config.env ] && cp /opt/deployment/config.env /tmp/dep/ || true
+[ -f /opt/deployment/install.env ] && cp /opt/deployment/install.env /tmp/dep/ || true
+find /tmp/dep -type f \( -name '*.sh' -o -name '*.env' -o -name '*.yml' \) -exec sed -i 's/\r$//' {} +
+cd /tmp/dep
+NAME="$1"; shift
+exec bash "scripts/deployctl.sh" "script" "$NAME" "$@"
+`
+
+func (r *Runner) runArgs(dockerSocket, img, scriptName string, argv []string) []string {
+	runArgv := append([]string(nil), argv...)
+	if r.configFile != "" {
+		runArgv = append(runArgv, "--config", r.configFile)
+	}
+	full := r.dockerArgs(dockerSocket)
+	full = append(full,
+		img,
+		// CRLF tolerance: scripts authored on Windows have \r line endings
+		// which break bash. Stage to a writable dir, strip CRLF, then exec.
+		"bash", "-c", runnerStageCommand,
+		"--", scriptName,
+	)
+	return append(full, runArgv...)
+}
+
 // RunWithCallback executes a script like Run and invokes onLine for every
 // normalized output line before it is streamed to the caller. The callback is
 // useful for durable operation history and must not write to w.
@@ -1014,9 +1085,6 @@ func (r *Runner) RunWithCallback(ctx context.Context, w io.Writer, scriptName st
 			return werr
 		}
 	}
-	if r.configFile != "" {
-		argv = append(argv, "--config", r.configFile)
-	}
 
 	// Docker socket path: Linux/macOS use a Unix socket; Windows Docker Desktop
 	// exposes a named pipe. We detect by checking for the pipe path first.
@@ -1027,25 +1095,7 @@ func (r *Runner) RunWithCallback(ctx context.Context, w io.Writer, scriptName st
 		dockerSocket = `//./pipe/docker_engine://./pipe/docker_engine`
 	}
 
-	full := r.dockerArgs(dockerSocket)
-	full = append(full,
-		img,
-		// CRLF tolerance: scripts authored on Windows have \r line endings
-		// which break bash. Stage to a writable dir, strip CRLF, then exec.
-		"bash", "-c", `
-set -e
-mkdir -p /tmp/dep
-cp -r /opt/deployment/scripts /tmp/dep/
-[ -f /opt/deployment/config.env ] && cp /opt/deployment/config.env /tmp/dep/ || true
-[ -f /opt/deployment/install.env ] && cp /opt/deployment/install.env /tmp/dep/ || true
-find /tmp/dep -type f \( -name '*.sh' -o -name '*.env' \) -exec sed -i 's/\r$//' {} +
-cd /tmp/dep
-NAME="$1"; shift
-exec bash "scripts/deployctl.sh" "script" "$NAME" "$@"
-`,
-		"--", scriptName,
-	)
-	full = append(full, argv...)
+	full := r.runArgs(dockerSocket, img, scriptName, argv)
 
 	cmd := exec.CommandContext(ctx, r.dockerBin, full...)
 	cmd.Env = append(os.Environ(), "TERM=dumb")

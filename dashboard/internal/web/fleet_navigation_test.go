@@ -79,6 +79,22 @@ func TestHandleIndexNoAppsHasNoOpenDestinations(t *testing.T) {
 	}
 }
 
+func TestHandleIndexIncludesFleetSyncAndVerifyQuickLinks(t *testing.T) {
+	body := executeIndexForTest(t, newFleetNavigationTestServer(t, nil))
+	for _, want := range []string{
+		`href="/scripts/deploy-all"`,
+		`Sync image`,
+		`href="/scripts/sync-tenant-nats"`,
+		`Sync NATS`,
+		`href="/scripts/verify-zatca-environment"`,
+		`Verify ZATCA`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("fleet index missing quick link token %q", want)
+		}
+	}
+}
+
 func TestFleetOpenStatePrefersRunningBackendWhenFrontendIsUnavailable(t *testing.T) {
 	state := fleetOpenStateForApps([]dokku.App{
 		{

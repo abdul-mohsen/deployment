@@ -1315,6 +1315,7 @@ func (s *server) handleScriptPage(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	sc = applyScriptQueryPrefill(sc, r.URL.Query())
 	s.render(w, "script.html", map[string]any{
 		"Env":              s.cfg.EnvName,
 		"Script":           sc,
@@ -1322,6 +1323,42 @@ func (s *server) handleScriptPage(w http.ResponseWriter, r *http.Request) {
 		"DefaultVersion":   s.compatibleDefaultImageVersion(r.Context(), imageSelectionScope(sc, nil), ""),
 		"RunnerConfigured": s.cfg.ScriptsHostPath != "",
 	})
+}
+
+func applyScriptQueryPrefill(sc *scripts.Script, query url.Values) *scripts.Script {
+	if sc == nil || len(query) == 0 || len(sc.Fields) == 0 {
+		return sc
+	}
+	clone := *sc
+	clone.Fields = append([]scripts.Field(nil), sc.Fields...)
+	for i := range clone.Fields {
+		f := &clone.Fields[i]
+		if f.Secret || f.Type == "hidden" || f.Type == "password" || f.Type == "kv" || f.Type == "checkbox" || f.ImageScope != "" {
+			continue
+		}
+		raw := query.Get(f.Name)
+		if raw == "" && (f.Name == "_pos_name" || f.Name == "name") {
+			raw = query.Get("tenant")
+		}
+		val := strings.TrimSpace(raw)
+		if val == "" {
+			continue
+		}
+		if f.Type == "select" {
+			allowed := false
+			for _, opt := range f.Options {
+				if opt == val {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				continue
+			}
+		}
+		f.Default = val
+	}
+	return &clone
 }
 
 // handleScriptRun takes form values, builds an argv, and streams the script's
@@ -1859,6 +1896,27 @@ func buildArgv(sc *scripts.Script, form url.Values) ([]string, error) {
 	if mu := strings.TrimSpace(form.Get("manager_user")); mu != "" {
 		if strings.TrimSpace(form.Get("manager_password")) == "" {
 			return nil, fmt.Errorf("Manager password is required when a Manager username is set")
+		}
+	}
+	switch sc.Slug() {
+	case "sync-tenant-nats":
+		if form.Get("no_restart") != "" && form.Get("force_restart") != "" {
+			return nil, fmt.Errorf("No restart cannot be combined with Force restart")
+		}
+		if form.Get("no_restart") != "" && form.Get("include_stopped") != "" {
+			return nil, fmt.Errorf("No restart cannot be combined with Include stopped apps")
+		}
+	case "verify-zatca-environment":
+		if form.Get("db_only") != "" {
+			if form.Get("nats_only") != "" {
+				return nil, fmt.Errorf("DB only cannot be combined with NATS only")
+			}
+			if strings.TrimSpace(form.Get("tenant")) != "" {
+				return nil, fmt.Errorf("DB only cannot be combined with Tenant")
+			}
+			if strings.TrimSpace(form.Get("tenant_db")) != "" {
+				return nil, fmt.Errorf("DB only cannot be combined with Tenant DB")
+			}
 		}
 	}
 	return append(positionals, flags...), nil

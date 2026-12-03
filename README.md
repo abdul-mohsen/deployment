@@ -306,6 +306,14 @@ binding strictly loopback (`127.0.0.1:${ZATCA_NATS_MONITOR_PORT:-8222}:8222`);
 if an older running container lacks `NATS_MONITOR_HOST=0.0.0.0`, recreate it
 with `scripts/setup-zatca-daemon.sh --recreate` to resolve host `curl error 56`.
 
+`verify-zatca-environment.sh` (`stack verify`) is also available in the
+Dashboard UI under the Scripts catalog, Fleet header quick actions
+(`Verify ZATCA`), and per-tenant Quick links (`Verify NATS`). The Dashboard
+sidecar runner stages `dashboard/docker-compose*.yml` into
+`/tmp/dep/dashboard/` so Compose parity checks resolve inside the runner
+container. Ensure the runner image provides `python3` for `--nats-only` (and
+post-sync verification) and a `mysql` CLI for `--db-only`.
+
 ### Syncing drifted backend NATS credentials across tenants
 
 If `verify-zatca-environment.sh --nats-only` reports Dokku or running-container
@@ -332,7 +340,11 @@ updating their Dokku config (unless `--include-stopped` is passed), uses
 `dokku ps:rebuild` when `host-gateway` was missing and `dokku ps:restart` when
 only NATS config changed, never touches frontends/databases/images, redacts
 `NATS_PASSWORD` from all output, and runs `verify-zatca-environment.sh --nats-only`
-afterwards (skip with `--no-verify` or `--no-restart`).
+afterwards (skip with `--no-verify` or `--no-restart`). `sync-tenant-nats.sh`
+(`nats sync`) is also available in the Dashboard UI via the Scripts catalog,
+Fleet header quick actions (`Sync NATS`), and per-tenant Quick links
+(`Sync NATS`); automatic post-sync verification requires `python3` in the
+Dashboard runner image unless `--no-verify` is selected.
 
 ### Refreshing the daemon image
 
@@ -404,16 +416,22 @@ authentication rejection, verify the configured password and matching MySQL
 
 ## Tenant company seed readiness
 
-Tenant initialization verifies the backend's effective `HOST`/`DBNAME`
-against the database target it will migrate and seed. It reads the first
-company row back after the company/store seed and requires its `tenant_key` to
-match the master tenant registry before reporting initialization complete or
-deploying the backend image. A conflicting existing tenant key, target
-mismatch, seed error, or failed read-back stops deployment without dropping
-the tenant database or restoring a backup. Initializer MySQL client
-connections use a five-second connect timeout; this does not limit query time.
-The `Company seed verified` log is required evidence; a successful migration
-and table check alone does not prove that the seed reached the database.
+Tenant initialization (`scripts/init-tenant-db.sh`) executes tenant-user MySQL
+queries via Docker (`mysql:8.0` with
+`--add-host=host.docker.internal:host-gateway`) regardless of
+`MYSQL_CLIENT_MODE`, matching Docker-subnet-only tenant grants
+(`usr_<tenant>@${MYSQL_TENANT_HOST}`). It verifies the backend's effective
+`HOST`/`DBNAME` against the database target it will migrate and seed, and fails
+closed if schema verification (required base tables) or seed role/permission
+assignment queries fail. It reads the first company row back after the
+company/store seed and requires its `tenant_key` to match the master tenant
+registry before reporting initialization complete or deploying the backend
+image. A conflicting existing tenant key, target mismatch, seed error, or
+failed read-back stops deployment without dropping the tenant database or
+restoring a backup. Initializer MySQL client connections use a five-second
+connect timeout; this does not limit query time. The `Company seed verified`
+log is required evidence; a successful migration and table check alone does not
+prove that the seed reached the database.
 
 For recovery, compare the non-secret backend `HOST`/`DBNAME` with the
 initializer's host/port and derived tenant database, then inspect the tenant
@@ -518,6 +536,10 @@ sudo ./scripts/setup.sh
 sudo ./scripts/deployctl.sh setup dev-tenant        # creates the one dev tenant
 ```
 
+`setup-dev-tenant.sh` accepts `--config` / `--env-file` (failing closed if an
+explicit path is missing) and forwards `--config` to `create-tenant.sh`,
+`set-tenant-image.sh`, and `deploy-all.sh`.
+
 ## ZATCA secret generation
 
 From the repository root, run `bash scripts/generate-zatca-secrets.sh` to
@@ -567,8 +589,9 @@ non-empty dump).
 - **Automatic backups** (`--origin auto`, the default) are retained for
   `BACKUP_RETENTION_DAYS` (default 30) and then pruned by policy.
 - **Automatic deploys create a verified backup first.** `auto-pull.sh` takes a
-  `--require-verified` backup before redeploying; if it can't be verified the
-  deploy is skipped and retried next cycle. Opt out with
+  `--require-verified` backup before redeploying (forwarding `--config` to
+  `backup-tenant.sh` and `deploy-all.sh`); if it can't be verified the deploy
+  is skipped and retried next cycle. Opt out with
   `AUTO_BACKUP_BEFORE_REDEPLOY=0` (not recommended).
 - **Auto-redeploy can be disabled per environment/tenant** by listing tenant
   names in `AUTO_REDEPLOY_DISABLED` or by unchecking the dashboard toggle.
@@ -654,7 +677,11 @@ against the previous global digest. An all-tenant webhook records the global
 marker only when `deploy-all.sh` reports every eligible tenant successful.
 State updates are locked and written atomically only after deployment succeeds;
 duplicate webhook deliveries are therefore safe to retry. Legacy
-`<type>.digest` files remain readable for the configured `DEV_TAG`.
+`<type>.digest` files remain readable for the configured `DEV_TAG`. Both
+`auto-pull.sh` and `webhook-server.sh` accept `--config` / `--env-file`
+(failing closed if an explicit path is missing) and forward `--config` to
+downstream scripts (`backup-tenant.sh` and `deploy-all.sh` for `auto-pull.sh`;
+`deploy-all.sh` for `webhook-server.sh`).
 
 ## Tenant image provenance and migration safety
 

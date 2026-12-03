@@ -556,9 +556,7 @@ FRONTEND_APP="${TENANT_NAME}-frontend"
 if ! $ROUTING_ONLY; then
     prepare_backend_nats_url || exit 1
     prepare_backend_nats_credentials || exit 1
-    if [ -n "$BACKEND_IMAGE" ] || $RESTART || [ -n "$SCALE" ]; then
-        ensure_dokku_host_gateway "$BACKEND_APP" || exit 1
-    fi
+    ensure_dokku_host_gateway "$BACKEND_APP" || exit 1
 fi
 
 # Reconcile persisted routing before any image pull, migration, or deploy.

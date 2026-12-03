@@ -20,26 +20,55 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/lib.sh"
-deployment_init_logging
 
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 log()  { deployment_log INFO "$*"; echo -e "[$(date '+%F %T')] ${GREEN}[+]${NC} $*"; }
 warn() { deployment_log WARN "$*"; echo -e "[$(date '+%F %T')] ${YELLOW}[!]${NC} $*"; }
 info() { deployment_log INFO "$*"; echo -e "[$(date '+%F %T')] ${BLUE}[i]${NC} $*"; }
 
-CONFIG_FILE="$PROJECT_DIR/config.env"
+CONFIG_FILE="${CONFIG_FILE:-$PROJECT_DIR/config.env}"
+CONFIG_EXPLICIT=false
 CHECK_TYPE="both"   # backend | frontend | both
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --type)   CHECK_TYPE="$2"; shift 2 ;;
-        --config) CONFIG_FILE="$2"; shift 2 ;;
-        -*)       echo "Unknown option: $1"; exit 1 ;;
+        --type)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "--type requires a value" >&2; exit 1; }
+            CHECK_TYPE="$2"; shift 2
+            ;;
+        --type=*)
+            CHECK_TYPE="${1#*=}"
+            [ -n "$CHECK_TYPE" ] || { echo "--type requires a value" >&2; exit 1; }
+            shift
+            ;;
+        --config|--env-file)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "$1 requires a path" >&2; exit 1; }
+            CONFIG_FILE="$2"; CONFIG_EXPLICIT=true; shift 2
+            ;;
+        --config=*|--env-file=*)
+            CONFIG_FILE="${1#*=}"
+            [ -n "$CONFIG_FILE" ] || { echo "${1%%=*} requires a path" >&2; exit 1; }
+            CONFIG_EXPLICIT=true; shift
+            ;;
+        -*)       echo "Unknown option: $1" >&2; exit 1 ;;
         *)        shift ;;
     esac
 done
 
+if $CONFIG_EXPLICIT && [ ! -f "$CONFIG_FILE" ]; then
+    echo "Config file not found: $CONFIG_FILE" >&2
+    exit 1
+fi
+
 [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
+deployment_init_logging
+
+# Prevent lib.sh ensure_dokku_running from re-sourcing default config.env/install.env
+# over an explicitly loaded config file when the target Dokku container is running.
+if [ -z "${_DOKKU_ENSURED:-}" ] && command -v docker >/dev/null 2>&1 &&
+    docker ps --format '{{.Names}}' 2>/dev/null | tr -d '\r' | grep -qxF "${DOKKU_CONTAINER:-dokku}"; then
+    export _DOKKU_ENSURED=1
+fi
 
 DOCKERHUB_USERNAME="${DOCKERHUB_USERNAME:-}"
 BACKEND_IMAGE="${BACKEND_IMAGE:-${DOCKERHUB_USERNAME:+${DOCKERHUB_USERNAME}/ifritah-api}}"
@@ -122,9 +151,14 @@ ensure_auto_backup() {
     fi
     AUTO_BACKUP_ATTEMPTED=1
     info "Creating verified pre-deploy backup for $DEV_TENANT ..."
-    if bash "$SCRIPT_DIR/backup-tenant.sh" "$DEV_TENANT" \
-            --origin auto --owner auto-redeploy --require-verified --no-prune \
-            --config "$CONFIG_FILE"; then
+    local -a backup_args=(
+        "$DEV_TENANT"
+        --origin auto --owner auto-redeploy --require-verified --no-prune
+    )
+    if [ -n "${CONFIG_FILE:-}" ] && [ -f "$CONFIG_FILE" ]; then
+        backup_args+=(--config "$CONFIG_FILE")
+    fi
+    if bash "$SCRIPT_DIR/backup-tenant.sh" "${backup_args[@]}"; then
         AUTO_BACKUP_OK=1
         return 0
     fi
@@ -163,10 +197,17 @@ check_and_deploy() {
     # If it cannot be produced, retry on the next poll instead.
     ensure_auto_backup || return 0
 
-    if PREDEPLOY_BACKUP_VERIFIED=1 bash "$SCRIPT_DIR/deploy-all.sh" "$full_image" \
-            --type "$app_type" \
-            --tenant "$DEV_TENANT" \
-            --skip-canary; then
+    local -a deploy_args=(
+        "$full_image"
+        --type "$app_type"
+        --tenant "$DEV_TENANT"
+        --skip-canary
+    )
+    if [ -n "${CONFIG_FILE:-}" ] && [ -f "$CONFIG_FILE" ]; then
+        deploy_args+=(--config "$CONFIG_FILE")
+    fi
+
+    if PREDEPLOY_BACKUP_VERIFIED=1 bash "$SCRIPT_DIR/deploy-all.sh" "${deploy_args[@]}"; then
         if ! auto_pull_digest_write_for_tenant "$app_type" "$DEV_TAG" "$DEV_TENANT" \
                 "$remote_digest" "$image" "$DIGEST_DIR"; then
             warn "Deploy succeeded but digest state could not be persisted for ${full_image}; it will retry."

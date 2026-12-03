@@ -46,6 +46,10 @@ func TestTenantTemplateLinksToAvailableAppDetails(t *testing.T) {
 		`View frontend app details`,
 		`href="/scripts/update-tenant?_pos_name=acme"`,
 		`href="/scripts/tail-logs?tenant=acme"`,
+		`href="/scripts/sync-tenant-nats?tenant=acme"`,
+		`Sync NATS`,
+		`href="/scripts/verify-zatca-environment?tenant=acme&amp;nats_only=1"`,
+		`Verify NATS`,
 		`href="/tenants/acme/accounting-export"`,
 		`href="/scripts/remove-tenant?_pos_name=acme"`,
 	} {

@@ -179,6 +179,8 @@
     <div class="quick-links">
       <a href="/scripts/update-tenant?_pos_name={{.Tenant}}" class="quick-link">Update config</a>
       <a href="/scripts/tail-logs?tenant={{.Tenant}}" class="quick-link">Tail logs</a>
+      <a href="/scripts/sync-tenant-nats?tenant={{.Tenant}}" class="quick-link">Sync NATS</a>
+      <a href="/scripts/verify-zatca-environment?tenant={{.Tenant}}&amp;nats_only=1" class="quick-link">Verify NATS</a>
       <a href="/tenants/{{.Tenant}}/accounting-export" class="quick-link">Export accounting ↓</a>
       <a href="/scripts/remove-tenant?_pos_name={{.Tenant}}" class="quick-link danger">Delete tenant</a>
     </div>

@@ -141,8 +141,12 @@ json_escape() {
 }
 
 tenant_missing_required_tables() {
-    run_tenant_mysql "$TENANT_DB_NAME" -N -B -e "SELECT required.name FROM (SELECT 'company' AS name UNION ALL SELECT 'branches' UNION ALL SELECT 'store' UNION ALL SELECT 'user') required LEFT JOIN information_schema.tables existing ON existing.table_schema=DATABASE() AND existing.table_name=required.name WHERE existing.table_name IS NULL;" \
-        | paste -sd ',' -
+    local rows
+    if ! rows="$(run_tenant_mysql "$TENANT_DB_NAME" -N -B -e "SELECT required.name FROM (SELECT 'company' AS name UNION ALL SELECT 'branches' UNION ALL SELECT 'store' UNION ALL SELECT 'user') required LEFT JOIN information_schema.tables existing ON existing.table_schema=DATABASE() AND existing.table_name=required.name WHERE existing.table_name IS NULL;")"; then
+        return 1
+    fi
+    [ -n "$rows" ] || return 0
+    printf '%s\n' "$rows" | awk 'NF' | paste -sd ',' -
 }
 
 validate_tenant_schema() {
@@ -150,10 +154,13 @@ validate_tenant_schema() {
         return 0
     fi
     local missing
-    missing="$(tenant_missing_required_tables)"
+    if ! missing="$(tenant_missing_required_tables)"; then
+        error "Failed to verify required base tables in ${TENANT_DB_NAME}."
+        return 1
+    fi
     if [ -n "$missing" ]; then
         error "Tenant schema is incomplete in ${TENANT_DB_NAME}; missing required tables: $missing"
-        exit 1
+        return 1
     fi
     info "Tenant schema verified: required base tables exist."
 }
@@ -164,9 +171,13 @@ ensure_tenant_database() {
         return 0
     fi
 
-    run_mysql --connect-timeout=5 <<SQLEOF
+    if ! run_mysql --connect-timeout=5 <<SQLEOF
 CREATE DATABASE IF NOT EXISTS \`${TENANT_DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 SQLEOF
+    then
+        error "Failed to ensure tenant database exists: ${TENANT_DB_NAME}."
+        return 1
+    fi
 }
 
 resolve_backend_image() {
@@ -195,7 +206,7 @@ resolve_backend_image() {
     fi
 
     error "Backend image is required to run goose migrations. Pass --backend-image <image>."
-    exit 1
+    return 1
 }
 
 ensure_backend_image_available() {
@@ -207,24 +218,30 @@ ensure_backend_image_available() {
     case "$TENANT_IMAGE_PULL_POLICY" in
         always)
             log "Pulling backend image: $image"
-            docker pull "$image" >/dev/null
+            docker pull "$image" >/dev/null || {
+                error "Failed to pull backend image: $image"
+                return 1
+            }
             ;;
         missing)
             if docker image inspect "$image" >/dev/null 2>&1; then
                 return 0
             fi
             log "Pulling backend image: $image"
-            docker pull "$image" >/dev/null
+            docker pull "$image" >/dev/null || {
+                error "Failed to pull backend image: $image"
+                return 1
+            }
             ;;
         never)
             if ! docker image inspect "$image" >/dev/null 2>&1; then
                 error "Backend image is not present locally and TENANT_IMAGE_PULL_POLICY=never: $image"
-                exit 1
+                return 1
             fi
             ;;
         *)
             error "TENANT_IMAGE_PULL_POLICY must be 'always', 'missing', or 'never' (got: $TENANT_IMAGE_PULL_POLICY)"
-            exit 1
+            return 1
             ;;
     esac
 }
@@ -389,27 +406,6 @@ verify_backend_database_target() {
     info "Verified tenant DB target for ${BACKEND_APP}: host, port, and database match backend HOST/DBNAME."
 }
 
-resolve_mysql_host_for_client() {
-    local host="$1"
-    case "$host" in
-        localhost|127.0.0.1|::1)
-            if [ "$_MYSQL_VIA" = "docker" ]; then
-                echo "host.docker.internal"
-            else
-                echo "127.0.0.1"
-            fi
-            ;;
-        host.docker.internal)
-            if [ "$_MYSQL_VIA" = "host" ]; then
-                echo "127.0.0.1"
-            else
-                echo "host.docker.internal"
-            fi
-            ;;
-        *) echo "$host" ;;
-    esac
-}
-
 tenant_db_user() {
     local user
     user="$(tenant_db_setting DB_USER "")"
@@ -428,7 +424,7 @@ run_tenant_mysql() {
     local db="${1:-$TENANT_DB_NAME}"
     shift || true
 
-    local user password host port
+    local user password host port container_host
     user="$(tenant_db_user)"
     password="$(tenant_db_password)"
     host="$(tenant_db_host)"
@@ -436,26 +432,31 @@ run_tenant_mysql() {
 
     if [ -z "$password" ]; then
         error "Tenant DB password is missing from ${BACKEND_APP} config; cannot connect as tenant user."
-        exit 1
+        return 1
     fi
 
-    if [ "$_MYSQL_VIA" = "host" ]; then
-        MYSQL_PWD="$password" mysql --protocol=TCP -h "$(resolve_mysql_host_for_client "$host")" -P "$port" -u "$user" --connect-timeout=5 "$db" "$@"
-    else
-        docker run --rm -i \
-            --add-host=host.docker.internal:host-gateway \
-            -e "MYSQL_PWD=$password" \
-            mysql:8.0 \
-            mysql --protocol=TCP -h "$(resolve_mysql_host_for_client "$host")" -P "$port" -u "$user" --connect-timeout=5 "$db" "$@"
+    if ! command -v docker >/dev/null 2>&1; then
+        error "docker is required to connect to ${db} as tenant user '${user}' (tenant MySQL grants only allow Docker clients)."
+        return 1
     fi
+
+    container_host="$(mysql_host_for_container "$host")"
+    # Tenant DB users only hold Docker-client grants (@localhost is dropped by
+    # create-tenant.sh), so tenant queries must always run via Docker (matching
+    # goose_run and backend containers), regardless of MYSQL_CLIENT_MODE.
+    MYSQL_PWD="$password" docker run --rm -i \
+        --add-host=host.docker.internal:host-gateway \
+        -e MYSQL_PWD \
+        mysql:8.0 \
+        mysql --protocol=TCP -h "$container_host" -P "$port" -u "$user" --connect-timeout=5 "$db" "$@"
 }
 
 apply_schema() {
-    ensure_tenant_database
+    ensure_tenant_database || return 1
 
     local image
-    image="$(resolve_backend_image)"
-    ensure_backend_image_available "$image"
+    image="$(resolve_backend_image)" || return 1
+    ensure_backend_image_available "$image" || return 1
 
     log "Running goose migrations from ${image}: /app/migrate up"
     if $DRY_RUN; then
@@ -464,7 +465,7 @@ apply_schema() {
         goose_run "$image" up "$(tenant_db_host)" "$(tenant_db_port)" "$TENANT_DB_NAME" \
             "$(tenant_db_user)" "$(tenant_db_password)" || {
             error "goose migrations failed for ${TENANT_DB_NAME}; tenant DB is not initialized."
-            exit 1
+            return 1
         }
     fi
 
@@ -567,24 +568,33 @@ http_post_register() {
 set_user_role() {
     local username="$1"
     local role="$2"
-    local username_sql
+    local username_sql role_sql
     username_sql="$(sql_escape "$username")"
+    role_sql="$(sql_escape "$role")"
 
     if $DRY_RUN; then
         info "Would set role '$role' for user '$username'"
         return 0
     fi
 
-    local user_id
-    user_id="$(run_tenant_mysql "$TENANT_DB_NAME" -N -B -e "SELECT id FROM \`user\` WHERE username='${username_sql}' LIMIT 1;" | awk 'NF { print $1; exit }')"
+    local user_id_raw user_id
+    if ! user_id_raw="$(run_tenant_mysql "$TENANT_DB_NAME" -N -B -e "SELECT id FROM \`user\` WHERE username='${username_sql}' LIMIT 1;")"; then
+        error "Failed to look up seed user '$username' in ${TENANT_DB_NAME}."
+        return 1
+    fi
+    user_id="$(printf '%s\n' "$user_id_raw" | awk 'NF { print $1; exit }')"
     if [ -z "$user_id" ]; then
         error "Seed user '$username' was not found after registration."
-        exit 1
+        return 1
+    fi
+    if ! [[ "$user_id" =~ ^[0-9]+$ ]]; then
+        error "Unexpected user id '$user_id' returned for seed user '$username' in ${TENANT_DB_NAME}."
+        return 1
     fi
 
-    run_tenant_mysql "$TENANT_DB_NAME" <<SQLEOF
+    if ! run_tenant_mysql "$TENANT_DB_NAME" <<SQLEOF
 UPDATE \`user\`
-SET role='${role}', is_active=1, company_id=1
+SET role='${role_sql}', is_active=1, company_id=1
 WHERE id=${user_id};
 
 INSERT INTO user_permission (user_id, resource, can_view, can_add, can_edit, can_delete)
@@ -603,6 +613,10 @@ ON DUPLICATE KEY UPDATE
   can_edit=VALUES(can_edit),
   can_delete=VALUES(can_delete);
 SQLEOF
+    then
+        error "Failed to update role and permissions for seed user '$username' in ${TENANT_DB_NAME}."
+        return 1
+    fi
 }
 
 register_seed_user() {
@@ -643,7 +657,7 @@ register_seed_user() {
 
         if [ "$status" = "201" ] || [ "$status" = "200" ] || [ "$status" = "409" ]; then
             [ "$status" = "409" ] && warn "User '$username' already exists; updating role and permissions."
-            set_user_role "$username" "$role"
+            set_user_role "$username" "$role" || return 1
             return 0
         fi
 
@@ -653,11 +667,11 @@ register_seed_user() {
         fi
 
         error "Failed to register user '$username' (HTTP $status): $body"
-        exit 1
+        return 1
     done
 
     error "Tenant app did not become ready for seed registration after 60 seconds."
-    exit 1
+    return 1
 }
 
 seed_users() {
@@ -671,8 +685,8 @@ seed_users() {
     company_name="$(env_value COMPANY_NAME)"
     company_name="${company_name:-$TENANT_NAME}"
 
-    register_seed_user "$admin_user" "$admin_password" "admin" "${company_name} Admin"
-    register_seed_user "$manager_user" "$manager_password" "manager" "${company_name} Manager"
+    register_seed_user "$admin_user" "$admin_password" "admin" "${company_name} Admin" || return 1
+    register_seed_user "$manager_user" "$manager_password" "manager" "${company_name} Manager" || return 1
 }
 
 info "Tenant DB init target: $TENANT_NAME ($TENANT_DB_NAME)"

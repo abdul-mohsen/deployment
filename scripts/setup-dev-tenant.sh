@@ -27,24 +27,69 @@ error() { echo -e "${RED}[✗]${NC} $*" >&2; }
 info()  { echo -e "${BLUE}[i]${NC} $*"; }
 
 CONFIG_FILE="${CONFIG_FILE:-$PROJECT_DIR/config.env}"
-[ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
-BASE_DOMAIN="${BASE_DOMAIN:-app.example.com}"
-
-NAME="${DEV_TENANT:-dev}"
-TAG="${DEV_TAG:-dev}"
+CONFIG_EXPLICIT=false
+NAME_ARG=""
+TAG_ARG=""
 PIN_FRONTEND=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --name)     NAME="$2"; shift 2 ;;
-        --tag)      TAG="$2"; shift 2 ;;
-        --frontend) PIN_FRONTEND=true; shift ;;
-        --config)   CONFIG_FILE="$2"; shift 2 ;;
-        -h|--help)  sed -n '1,20p' "$0"; exit 0 ;;
-        *)          error "Unknown option: $1"; exit 1 ;;
+        --name)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { error "--name requires a value"; exit 1; }
+            NAME_ARG="$2"; shift 2
+            ;;
+        --name=*)
+            NAME_ARG="${1#*=}"
+            [ -n "$NAME_ARG" ] || { error "--name requires a value"; exit 1; }
+            shift
+            ;;
+        --tag)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { error "--tag requires a value"; exit 1; }
+            TAG_ARG="$2"; shift 2
+            ;;
+        --tag=*)
+            TAG_ARG="${1#*=}"
+            [ -n "$TAG_ARG" ] || { error "--tag requires a value"; exit 1; }
+            shift
+            ;;
+        --frontend)
+            PIN_FRONTEND=true; shift
+            ;;
+        --config|--env-file)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { error "$1 requires a path"; exit 1; }
+            CONFIG_FILE="$2"; CONFIG_EXPLICIT=true; shift 2
+            ;;
+        --config=*|--env-file=*)
+            CONFIG_FILE="${1#*=}"
+            [ -n "$CONFIG_FILE" ] || { error "${1%%=*} requires a path"; exit 1; }
+            CONFIG_EXPLICIT=true; shift
+            ;;
+        -h|--help)
+            sed -n '1,20p' "$0"; exit 0
+            ;;
+        *)
+            error "Unknown option: $1"; exit 1
+            ;;
     esac
 done
 
+if $CONFIG_EXPLICIT && [ ! -f "$CONFIG_FILE" ]; then
+    error "Config file not found: $CONFIG_FILE"
+    exit 1
+fi
+
+[ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
+BASE_DOMAIN="${BASE_DOMAIN:-app.example.com}"
+
+# Prevent lib.sh ensure_dokku_running from re-sourcing default config.env/install.env
+# over an explicitly loaded config file when the target Dokku container is running.
+if [ -z "${_DOKKU_ENSURED:-}" ] && command -v docker >/dev/null 2>&1 &&
+    docker ps --format '{{.Names}}' 2>/dev/null | tr -d '\r' | grep -qxF "${DOKKU_CONTAINER:-dokku}"; then
+    export _DOKKU_ENSURED=1
+fi
+
+NAME="${NAME_ARG:-${DEV_TENANT:-dev}}"
+TAG="${TAG_ARG:-${DEV_TAG:-dev}}"
 NAME="$(tenant_full_name "$NAME")" || exit 1
 
 DOCKERHUB_USERNAME="${DOCKERHUB_USERNAME:-}"
@@ -55,6 +100,11 @@ fi
 
 BACKEND_IMG="${BACKEND_IMAGE:-${DOCKERHUB_USERNAME}/ifritah-api}:${TAG}"
 FRONTEND_IMG="${FRONTEND_IMAGE:-${DOCKERHUB_USERNAME}/ifritah-web}:${TAG}"
+
+CONFIG_ARGS=()
+if [ -n "${CONFIG_FILE:-}" ] && [ -f "$CONFIG_FILE" ]; then
+    CONFIG_ARGS=(--config "$CONFIG_FILE")
+fi
 
 log "Dev tenant setup"
 info "  Name:           ${NAME}"
@@ -67,28 +117,28 @@ if dokku apps:exists "$APP_BACKEND" 2>/dev/null; then
     info "Tenant '${NAME}' already exists — refreshing image pin only."
 else
     log "Creating tenant '${NAME}' (git-only, will be deployed by auto-pull)..."
-    bash "$SCRIPT_DIR/create-tenant.sh" "$NAME" --git-only --config "$CONFIG_FILE"
+    bash "$SCRIPT_DIR/create-tenant.sh" "$NAME" --git-only "${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}"
 fi
 
 # 2) Pin backend to DEV_TAG in the master DB so global deploys skip it
 log "Pinning ${NAME} backend → ${BACKEND_IMG}"
-bash "$SCRIPT_DIR/set-tenant-image.sh" "$NAME" --backend "$BACKEND_IMG" --config "$CONFIG_FILE"
+bash "$SCRIPT_DIR/set-tenant-image.sh" "$NAME" --backend "$BACKEND_IMG" "${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}"
 
 if $PIN_FRONTEND; then
     log "Pinning ${NAME} frontend → ${FRONTEND_IMG}"
-    bash "$SCRIPT_DIR/set-tenant-image.sh" "$NAME" --frontend "$FRONTEND_IMG" --config "$CONFIG_FILE"
+    bash "$SCRIPT_DIR/set-tenant-image.sh" "$NAME" --frontend "$FRONTEND_IMG" "${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}"
 fi
 
 # 3) Trigger an initial pull+deploy if the DEV_TAG image already exists on Docker Hub
 log "Triggering initial deploy from ${BACKEND_IMG}..."
-if bash "$SCRIPT_DIR/deploy-all.sh" "$BACKEND_IMG" --type backend --tenant "$NAME" --skip-canary; then
+if bash "$SCRIPT_DIR/deploy-all.sh" "$BACKEND_IMG" --type backend --tenant "$NAME" --skip-canary "${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}"; then
     log "Initial backend deploy ✓"
 else
     warn "Initial deploy failed (image may not exist yet). Push to your dev branch — auto-pull will pick it up."
 fi
 
 if $PIN_FRONTEND; then
-    if bash "$SCRIPT_DIR/deploy-all.sh" "$FRONTEND_IMG" --type frontend --tenant "$NAME" --skip-canary; then
+    if bash "$SCRIPT_DIR/deploy-all.sh" "$FRONTEND_IMG" --type frontend --tenant "$NAME" --skip-canary "${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}"; then
         log "Initial frontend deploy ✓"
     else
         warn "Initial frontend deploy failed — auto-pull will retry."

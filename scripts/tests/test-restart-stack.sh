@@ -72,6 +72,105 @@ echo "$OUT" | grep -q 'FAKE-DOKKU-LOG' && PASS "log dumped on start failure" \
     || { echo "$OUT"; FAIL "expected log dump"; }
 
 echo
+echo "=== 4b. ensure_dokku_running preserves custom CONFIG_FILE variables ==="
+CFG_ISO_REPO="$STUB_DIR/config-isolation-repo"
+mkdir -p "$CFG_ISO_REPO/scripts" "$CFG_ISO_REPO/bin"
+cp scripts/lib.sh "$CFG_ISO_REPO/scripts/lib.sh"
+cat > "$CFG_ISO_REPO/config.env" <<'CFG'
+MYSQL_HOST=repo-mysql
+NATS_URL=nats://repo-nats:4222
+BASE_DOMAIN=repo.example.com
+TENANT_NAME_PREFIX=prod-
+DOKKU_CONTAINER=dokku-repo
+DOKKU_PORT=19999
+DOKKU_HOSTNAME=repo.example.com
+CFG
+cat > "$CFG_ISO_REPO/install.env" <<'INST'
+MYSQL_HOST=install-mysql
+NATS_URL=nats://install-nats:4222
+BASE_DOMAIN=install.example.com
+TENANT_NAME_PREFIX=inst-
+DOKKU_CONTAINER=dokku-install
+DOKKU_PORT=19998
+DOKKU_HOSTNAME=install.example.com
+INST
+cat > "$CFG_ISO_REPO/config.dev.env" <<'DEVCFG'
+MYSQL_HOST=dev-mysql
+NATS_URL=nats://dev-nats:4222
+BASE_DOMAIN=dev.example.com
+TENANT_NAME_PREFIX=dev-
+DOKKU_CONTAINER=dokku-dev
+DOKKU_PORT=18888
+DOKKU_HOSTNAME=dev.example.com
+DEVCFG
+cat > "$CFG_ISO_REPO/scripts/setup-dokku.sh" <<'SETUPSTUB'
+#!/usr/bin/env bash
+echo "SETUP_DOKKU port=${DOKKU_PORT:-} host=${DOKKU_HOSTNAME:-}" >> "${SETUP_TRACE_FILE:?}"
+SETUPSTUB
+chmod +x "$CFG_ISO_REPO/scripts/setup-dokku.sh"
+cat > "$CFG_ISO_REPO/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+if [ "${1:-}" = "ps" ]; then
+    [ -n "${STUB_RUNNING_CONTAINER:-}" ] && echo "$STUB_RUNNING_CONTAINER"
+    exit 0
+fi
+exit 0
+STUB
+chmod +x "$CFG_ISO_REPO/bin/docker"
+
+OUT="$(PATH="$CFG_ISO_REPO/bin:$PATH" STUB_RUNNING_CONTAINER=dokku-dev bash -c '
+    set -euo pipefail
+    source "$1/scripts/lib.sh"
+    CONFIG_FILE="$1/config.dev.env"
+    source "$CONFIG_FILE"
+    ensure_dokku_running
+    printf "MYSQL_HOST=%s\nNATS_URL=%s\nBASE_DOMAIN=%s\nTENANT_NAME_PREFIX=%s\nDOKKU_CONTAINER=%s\nDOKKU_PORT=%s\n" \
+        "$MYSQL_HOST" "$NATS_URL" "$BASE_DOMAIN" "$TENANT_NAME_PREFIX" "$DOKKU_CONTAINER" "$DOKKU_PORT"
+' _ "$CFG_ISO_REPO" 2>&1)"
+echo "$OUT" | grep -qx 'MYSQL_HOST=dev-mysql' \
+    && echo "$OUT" | grep -qx 'NATS_URL=nats://dev-nats:4222' \
+    && echo "$OUT" | grep -qx 'BASE_DOMAIN=dev.example.com' \
+    && echo "$OUT" | grep -qx 'TENANT_NAME_PREFIX=dev-' \
+    && echo "$OUT" | grep -qx 'DOKKU_CONTAINER=dokku-dev' \
+    && echo "$OUT" | grep -qx 'DOKKU_PORT=18888' \
+    && PASS "ensure_dokku_running preserves sourced custom CONFIG_FILE vars" \
+    || { echo "$OUT"; FAIL "ensure_dokku_running clobbered sourced custom CONFIG_FILE vars"; }
+
+OUT="$(PATH="$CFG_ISO_REPO/bin:$PATH" STUB_RUNNING_CONTAINER=dokku-dev bash -c '
+    set -euo pipefail
+    source "$1/scripts/lib.sh"
+    CONFIG_FILE="$1/config.dev.env"
+    MYSQL_HOST=caller-mysql
+    unset DOKKU_CONTAINER NATS_URL BASE_DOMAIN TENANT_NAME_PREFIX
+    ensure_dokku_running
+    printf "MYSQL_HOST=%s\nDOKKU_CONTAINER=%s\nBASE_DOMAIN=%s\n" \
+        "$MYSQL_HOST" "${DOKKU_CONTAINER:-}" "${BASE_DOMAIN:-UNSET}"
+' _ "$CFG_ISO_REPO" 2>&1)"
+echo "$OUT" | grep -qx 'MYSQL_HOST=caller-mysql' \
+    && echo "$OUT" | grep -qx 'DOKKU_CONTAINER=dokku-dev' \
+    && echo "$OUT" | grep -qx 'BASE_DOMAIN=UNSET' \
+    && PASS "ensure_dokku_running reads DOKKU_CONTAINER from CONFIG_FILE in subshell without mutating other vars" \
+    || { echo "$OUT"; FAIL "ensure_dokku_running failed to read DOKKU_CONTAINER cleanly from CONFIG_FILE"; }
+
+SETUP_TRACE_FILE="$CFG_ISO_REPO/setup-dokku.trace"
+: > "$SETUP_TRACE_FILE"
+OUT="$(PATH="$CFG_ISO_REPO/bin:$PATH" SETUP_TRACE_FILE="$SETUP_TRACE_FILE" STUB_RUNNING_CONTAINER="" bash -c '
+    set -euo pipefail
+    source "$1/scripts/lib.sh"
+    CONFIG_FILE="$1/config.dev.env"
+    MYSQL_HOST=caller-mysql
+    BASE_DOMAIN=caller.example.com
+    ensure_dokku_running
+    printf "MYSQL_HOST=%s\nBASE_DOMAIN=%s\n" "$MYSQL_HOST" "$BASE_DOMAIN"
+' _ "$CFG_ISO_REPO" 2>&1)"
+grep -qx 'SETUP_DOKKU port=18888 host=dev.example.com' "$SETUP_TRACE_FILE" \
+    && echo "$OUT" | grep -qx 'MYSQL_HOST=caller-mysql' \
+    && echo "$OUT" | grep -qx 'BASE_DOMAIN=caller.example.com' \
+    && PASS "ensure_dokku_running runs setup-dokku.sh with CONFIG_FILE env in subshell without clobbering caller vars" \
+    || { echo "$OUT"; cat "$SETUP_TRACE_FILE"; FAIL "ensure_dokku_running setup-dokku.sh subshell isolation failed"; }
+rm -rf "$CFG_ISO_REPO"
+
+echo
 echo "=== 5. tenant backend is internal-only ==="
 if grep -n 'domains:add "$BACKEND_APP" "$TENANT_DOMAIN"' scripts/create-tenant.sh; then
     FAIL "backend must not get the public tenant domain"

@@ -49,25 +49,52 @@ send_response() {
         "$status" "${#body}" "$body"
 }
 
-CONFIG_FILE="$PROJECT_DIR/config.env"
-WEBHOOK_PORT=9999
-LOG_FILE="${WEBHOOK_LOG_FILE:-/var/log/webhook-deploy.log}"
+CONFIG_FILE="${CONFIG_FILE:-$PROJECT_DIR/config.env}"
+CONFIG_EXPLICIT=false
+WEBHOOK_PORT_ARG=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --port)   WEBHOOK_PORT="$2"; shift 2 ;;
-        --config) CONFIG_FILE="$2"; shift 2 ;;
-        -*)       echo "Unknown option: $1"; exit 1 ;;
-        *)        shift ;;
+        --port)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { error "--port requires a value" >&2; exit 1; }
+            WEBHOOK_PORT_ARG="$2"; shift 2
+            ;;
+        --port=*)
+            WEBHOOK_PORT_ARG="${1#*=}"
+            [ -n "$WEBHOOK_PORT_ARG" ] || { error "--port requires a value" >&2; exit 1; }
+            shift
+            ;;
+        --config|--env-file)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { error "$1 requires a path" >&2; exit 1; }
+            CONFIG_FILE="$2"; CONFIG_EXPLICIT=true; shift 2
+            ;;
+        --config=*|--env-file=*)
+            CONFIG_FILE="${1#*=}"
+            [ -n "$CONFIG_FILE" ] || { error "${1%%=*} requires a path" >&2; exit 1; }
+            CONFIG_EXPLICIT=true; shift
+            ;;
+        -*)
+            error "Unknown option: $1" >&2; exit 1
+            ;;
+        *)
+            shift
+            ;;
     esac
 done
 
+if $CONFIG_EXPLICIT && [ ! -f "$CONFIG_FILE" ]; then
+    error "Config file not found: $CONFIG_FILE" >&2
+    exit 1
+fi
+
 [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
 
+WEBHOOK_PORT="${WEBHOOK_PORT_ARG:-${WEBHOOK_PORT:-9999}}"
+LOG_FILE="${WEBHOOK_LOG_FILE:-/var/log/webhook-deploy.log}"
 WEBHOOK_SECRET="${WEBHOOK_SECRET:-}"
 
 if [ -z "$WEBHOOK_SECRET" ]; then
-    error "WEBHOOK_SECRET not set in config.env"
+    error "WEBHOOK_SECRET not set in $CONFIG_FILE"
     error "Add:  WEBHOOK_SECRET=\$(openssl rand -hex 32)"
     error "Then set the same value as a GitHub secret."
     exit 1
@@ -203,6 +230,9 @@ handle_request() {
     log "Deploy triggered: type=$app_type image=$image digest=$digest tenant=${tenant:-all}"
     local -a deploy_args=("$image" --type "$app_type")
     [ -n "$tenant" ] && deploy_args+=(--tenant "$tenant")
+    if [ -n "${CONFIG_FILE:-}" ] && [ -f "$CONFIG_FILE" ]; then
+        deploy_args+=(--config "$CONFIG_FILE")
+    fi
 
     local output
     if output=$("${WEBHOOK_DEPLOY_SCRIPT:-$SCRIPT_DIR/deploy-all.sh}" "${deploy_args[@]}" 2>&1); then

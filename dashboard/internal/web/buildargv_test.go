@@ -1,7 +1,10 @@
 package web
 
 import (
+	"context"
 	"html/template"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"slices"
@@ -10,6 +13,7 @@ import (
 
 	"github.com/abdul-mohsen/deployment/dashboard/internal/config"
 	"github.com/abdul-mohsen/deployment/dashboard/internal/scripts"
+	"github.com/go-chi/chi/v5"
 )
 
 func setVersionTestEnv(t *testing.T) {
@@ -397,4 +401,293 @@ func TestFilterAppNamesScopesTenantPrefix(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("filterAppNames() = %#v, want %#v", got, want)
 	}
+}
+
+func TestBuildArgv_SyncTenantNATS_ValidCombinations(t *testing.T) {
+	sc := scripts.Find("sync-tenant-nats.sh")
+	if sc == nil {
+		t.Fatal("sync-tenant-nats.sh not in catalog")
+	}
+
+	tests := []struct {
+		name string
+		form url.Values
+		want []string
+	}{
+		{
+			name: "all tenants defaults",
+			form: url.Values{},
+			want: nil,
+		},
+		{
+			name: "single tenant dry run",
+			form: url.Values{
+				"tenant":  {"acme"},
+				"dry_run": {"1"},
+			},
+			want: []string{"--tenant", "acme", "--dry-run"},
+		},
+		{
+			name: "force restart with include stopped and no verify",
+			form: url.Values{
+				"tenant":          {"dev-acme"},
+				"include_stopped": {"1"},
+				"force_restart":   {"1"},
+				"no_verify":       {"1"},
+			},
+			want: []string{"--tenant", "dev-acme", "--include-stopped", "--force-restart", "--no-verify"},
+		},
+		{
+			name: "no restart alone",
+			form: url.Values{
+				"tenant":     {"acme"},
+				"no_restart": {"1"},
+			},
+			want: []string{"--tenant", "acme", "--no-restart"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := buildArgv(sc, tt.form)
+			if err != nil {
+				t.Fatalf("buildArgv() error = %v", err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("buildArgv() = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildArgv_SyncTenantNATS_RejectsConflictingFlags(t *testing.T) {
+	sc := scripts.Find("sync-tenant-nats.sh")
+	if sc == nil {
+		t.Fatal("sync-tenant-nats.sh not in catalog")
+	}
+
+	tests := []struct {
+		name string
+		form url.Values
+		want string
+	}{
+		{
+			name: "no_restart with force_restart",
+			form: url.Values{
+				"no_restart":    {"1"},
+				"force_restart": {"1"},
+			},
+			want: "No restart cannot be combined with Force restart",
+		},
+		{
+			name: "no_restart with include_stopped",
+			form: url.Values{
+				"no_restart":      {"1"},
+				"include_stopped": {"1"},
+			},
+			want: "No restart cannot be combined with Include stopped apps",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := buildArgv(sc, tt.form)
+			if err == nil {
+				t.Fatalf("expected error %q, got nil", tt.want)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildArgv_VerifyZATCAEnvironment_ValidCombinations(t *testing.T) {
+	sc := scripts.Find("verify-zatca-environment.sh")
+	if sc == nil {
+		t.Fatal("verify-zatca-environment.sh not in catalog")
+	}
+
+	tests := []struct {
+		name string
+		form url.Values
+		want []string
+	}{
+		{
+			name: "full verification defaults",
+			form: url.Values{},
+			want: nil,
+		},
+		{
+			name: "nats only with tenant and tenant db and verbose",
+			form: url.Values{
+				"tenant":    {"acme"},
+				"tenant_db": {"tenant_dev_acme"},
+				"nats_only": {"1"},
+				"verbose":   {"1"},
+			},
+			want: []string{"--tenant", "acme", "--tenant-db", "tenant_dev_acme", "--nats-only", "--verbose"},
+		},
+		{
+			name: "db only with verbose",
+			form: url.Values{
+				"db_only": {"1"},
+				"verbose": {"1"},
+			},
+			want: []string{"--db-only", "--verbose"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := buildArgv(sc, tt.form)
+			if err != nil {
+				t.Fatalf("buildArgv() error = %v", err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("buildArgv() = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildArgv_VerifyZATCAEnvironment_RejectsConflictingFlags(t *testing.T) {
+	sc := scripts.Find("verify-zatca-environment.sh")
+	if sc == nil {
+		t.Fatal("verify-zatca-environment.sh not in catalog")
+	}
+
+	tests := []struct {
+		name string
+		form url.Values
+		want string
+	}{
+		{
+			name: "db_only with nats_only",
+			form: url.Values{
+				"db_only":   {"1"},
+				"nats_only": {"1"},
+			},
+			want: "DB only cannot be combined with NATS only",
+		},
+		{
+			name: "db_only with tenant",
+			form: url.Values{
+				"db_only": {"1"},
+				"tenant":  {"acme"},
+			},
+			want: "DB only cannot be combined with Tenant",
+		},
+		{
+			name: "db_only with tenant_db",
+			form: url.Values{
+				"db_only":   {"1"},
+				"tenant_db": {"tenant_dev_acme"},
+			},
+			want: "DB only cannot be combined with Tenant DB",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := buildArgv(sc, tt.form)
+			if err == nil {
+				t.Fatalf("expected error %q, got nil", tt.want)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tt.want)
+			}
+		})
+	}
+}
+
+func TestHandleScriptPagePrefillsQueryParametersAndPreservesCheckboxPrefill(t *testing.T) {
+	pages := map[string]*template.Template{
+		"script.html": template.Must(template.New("").Funcs(templateFuncs()).ParseFS(
+			tplFS,
+			"templates/_layout.html",
+			"templates/palette.html",
+			"templates/script.html",
+		)),
+	}
+	srv := &server{
+		cfg:       config.Config{EnvName: "test", ScriptsHostPath: "/opt/deployment"},
+		pages:     pages,
+		snapshots: &snapshotCache{},
+		imageTags: func(_ context.Context, _, _ string) (map[string]bool, map[string]bool, error) {
+			return map[string]bool{"dev": true}, map[string]bool{"dev": true}, nil
+		},
+	}
+	r := chi.NewRouter()
+	r.Get("/scripts/{name}", srv.handleScriptPage)
+
+	t.Run("sync-tenant-nats tenant prefill", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/scripts/sync-tenant-nats?tenant=acme", nil)
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rr.Code)
+		}
+		body := rr.Body.String()
+		for _, want := range []string{
+			`scripts/deployctl.sh nats sync`,
+			`name="tenant"`,
+			`value="acme"`,
+			`name="dry_run"`,
+			`name="include_stopped"`,
+			`name="no_restart"`,
+			`name="force_restart"`,
+			`name="no_verify"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("sync-tenant-nats page missing %q", want)
+			}
+		}
+	})
+
+	t.Run("verify-zatca-environment tenant and nats_only prefill", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/scripts/verify-zatca-environment?tenant=acme&nats_only=1", nil)
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rr.Code)
+		}
+		body := rr.Body.String()
+		for _, want := range []string{
+			`scripts/deployctl.sh stack verify`,
+			`name="tenant"`,
+			`value="acme"`,
+			`name="tenant_db"`,
+			`name="nats_only"`,
+			`name="db_only"`,
+			`name="verbose"`,
+			`if (!el || el.type === 'password' || el.type === 'hidden') continue;`,
+			`if (el.type === 'checkbox') {`,
+			`el.checked = value === '1' || value === 'true';`,
+			`if (!applyQueryPrefill()) {`,
+			`restoreSaved();`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("verify-zatca-environment page missing %q", want)
+			}
+		}
+		if strings.Contains(body, "restoreSaved();\n\n  function applyQueryPrefill()") {
+			t.Errorf("verify-zatca-environment page unconditionally runs restoreSaved() before query prefill")
+		}
+	})
+
+	t.Run("query prefill never populates password or secret fields", func(t *testing.T) {
+		sc := applyScriptQueryPrefill(scripts.Find("create-tenant.sh"), url.Values{
+			"tenant":         {"acme"},
+			"admin_password": {"should-not-prefill"},
+		})
+		for _, f := range sc.Fields {
+			if f.Name == "_pos_name" && f.Default != "acme" {
+				t.Errorf("_pos_name default = %q, want acme", f.Default)
+			}
+			if f.Name == "admin_password" && f.Default != "" {
+				t.Errorf("secret field admin_password was unexpectedly prefilled: %q", f.Default)
+			}
+		}
+	})
 }

@@ -1341,9 +1341,11 @@ run_mysqldump() {
 
 # Ensure the Dokku container exists and is running. If it's missing or
 # stopped, try to (re)create / start it via setup-dokku.sh, sourcing
-# install.env / config.env first so DOKKU_PORT and DOKKU_HOSTNAME come from
-# the operator's configuration. On failure, dump the last 200 lines of
-# `docker logs <dokku-container>` so the caller doesn't have to dig for the reason.
+# install.env / config.env first when no CONFIG_FILE is active so DOKKU_PORT
+# and DOKKU_HOSTNAME come from the operator's configuration without clobbering
+# a caller's explicit CONFIG_FILE environment. On failure, dump the last 200
+# lines of `docker logs <dokku-container>` so the caller doesn't have to dig
+# for the reason.
 #
 # Idempotent and cheap: a running container short-circuits in O(1).
 ensure_dokku_running() {
@@ -1354,19 +1356,46 @@ ensure_dokku_running() {
     local repo_dir
     repo_dir="$(dirname "$script_dir")"
 
-    # Source config.env first then install.env so the operator's install.env
-    # wins over the auto-generated config.env (matches setup-dokku.sh).
-    local f
-    for f in "$repo_dir/config.env" "$repo_dir/install.env"; do
-        if [ -f "$f" ]; then
-            # shellcheck disable=SC1090
-            set -a; . "$f"; set +a
+    local _dc=""
+    local _has_config_file=false
+    if [ -n "${CONFIG_FILE:-}" ] && [ -f "$CONFIG_FILE" ]; then
+        _has_config_file=true
+        # Do not re-source repo config.env / install.env into the caller's shell
+        # when CONFIG_FILE is active, so custom --config variables stay intact.
+        if [ -n "${DOKKU_CONTAINER:-}" ]; then
+            _dc="$DOKKU_CONTAINER"
+        else
+            _dc="$(
+                trap - ERR
+                set +eu
+                # shellcheck disable=SC1090
+                source "$CONFIG_FILE" >/dev/null 2>&1 || true
+                printf '%s' "${DOKKU_CONTAINER:-}" | tr -d '\r'
+            )"
+            if [ -n "$_dc" ]; then
+                DOKKU_CONTAINER="$_dc"
+            fi
         fi
-    done
+    else
+        # Source config.env first then install.env so the operator's install.env
+        # wins over the auto-generated config.env (matches setup-dokku.sh).
+        local _caller_dc="${DOKKU_CONTAINER:-}"
+        local f
+        for f in "$repo_dir/config.env" "$repo_dir/install.env"; do
+            if [ -f "$f" ]; then
+                # shellcheck disable=SC1090
+                set -a; . "$f"; set +a
+            fi
+        done
+        if [ -n "$_caller_dc" ]; then
+            DOKKU_CONTAINER="$_caller_dc"
+        fi
+        _dc="${DOKKU_CONTAINER:-}"
+    fi
 
     # DOKKU_CONTAINER can be set in config.env (e.g. "dokku-test-local") or
     # defaults to "dokku" for production installs.
-    local _dc="${DOKKU_CONTAINER:-dokku}"
+    _dc="${_dc:-dokku}"
 
     if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${_dc}"; then
         export _DOKKU_ENSURED=1
@@ -1385,7 +1414,32 @@ ensure_dokku_running() {
     fi
 
     echo "[+] dokku container not found — bootstrapping via setup-dokku.sh" >&2
-    if ! bash "$script_dir/setup-dokku.sh" >&2; then
+    local _setup_rc=0
+    if $_has_config_file; then
+        (
+            trap - ERR
+            _caller_port="${DOKKU_PORT:-}"
+            _caller_host="${DOKKU_HOSTNAME:-}"
+            # shellcheck disable=SC1090
+            set -a; . "$CONFIG_FILE"; set +a
+            if [ -n "$_caller_port" ]; then
+                DOKKU_PORT="$_caller_port"
+            fi
+            if [ -n "$_caller_host" ]; then
+                DOKKU_HOSTNAME="$_caller_host"
+            fi
+            if [ -n "${DOKKU_PORT:-}" ]; then
+                export DOKKU_PORT
+            fi
+            if [ -n "${DOKKU_HOSTNAME:-}" ]; then
+                export DOKKU_HOSTNAME
+            fi
+            exec bash "$script_dir/setup-dokku.sh"
+        ) >&2 || _setup_rc=$?
+    else
+        bash "$script_dir/setup-dokku.sh" >&2 || _setup_rc=$?
+    fi
+    if [ "$_setup_rc" -ne 0 ]; then
         echo "[✗] setup-dokku.sh failed. Last 200 log lines from dokku container (if any):" >&2
         docker logs --tail 200 "${_dc}" 2>&1 | sed 's/^/    /' >&2 || true
         return 1

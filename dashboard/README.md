@@ -70,6 +70,8 @@ runtime besides the docker socket.
 | `MIGRATION_DB_PASSWORD` | no       | falls back to `MYSQL_ADMIN_PASSWORD` |
 | `BACKUP_BEFORE_MIGRATION` | no    | `1`            |
 | `MIGRATION_STATUS_INTERVAL` | no | `5m`           |
+| `OBSERVABILITY_UI_URL`  | no      | — (optional OpenObserve base URL, `http`/`https` only) |
+| `DOZZLE_UI_URL`         | no      | — (optional Dozzle base URL, `http`/`https` only) |
 
 `MYSQL_ADMIN_USER` and `MYSQL_ADMIN_PASSWORD` identify the least-privileged
 deployment account used for direct MySQL operations. They do not need to be
@@ -267,10 +269,11 @@ cp observability/openobserve.env.example observability/openobserve.env
 chmod 600 observability/openobserve.env
 
 # dev-up.sh derives SCRIPTS_HOST_PATH, rebuilds the dashboard, and restarts
-# the dashboard plus the OpenObserve profile in one command.
+# the dashboard plus the OpenObserve + Dozzle profile in one command.
 bash ./dev-up.sh
 # Dashboard:   http://localhost:8088
 # OpenObserve: http://127.0.0.1:5080
+# Dozzle:      http://127.0.0.1:8089
 # Login: admin / admin   (override via ADMIN_USER / ADMIN_PASSWORD_HASH env)
 ```
 

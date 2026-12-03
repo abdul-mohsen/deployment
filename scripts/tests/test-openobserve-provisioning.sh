@@ -244,6 +244,10 @@ required_alerts = {
     "Ifritah - Telemetry gateway heartbeat missing": "ifritah_gateway_up",
     "Ifritah - Telemetry gateway health": "ifritah_gateway_forward_failures_total",
     "Ifritah - Telemetry gateway authentication blocked": "ifritah_gateway_auth_blocked",
+    "Ifritah - Container OOM kill detected": "ifritah_container_oom_kills_total",
+    "Ifritah - Container non-zero exit": "ifritah_container_nonzero_exits_total",
+    "Ifritah - NATS JetStream consumer backlog": "jetstream_consumer_num_pending",
+    "Ifritah - MySQL slow query spike": "mysql_global_status_slow_queries",
 }
 alerts_by_name = {alert["name"]: alert for alert in alerts["alerts"]}
 missing_alerts = sorted(set(required_alerts) - set(alerts_by_name))

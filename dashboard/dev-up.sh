@@ -66,6 +66,7 @@ echo ""
 echo "[+] Done."
 echo "    Dashboard:   http://localhost:8088"
 echo "    OpenObserve: http://127.0.0.1:${OBS_OPENOBSERVE_PORT:-5080}"
+echo "    Dozzle:      http://127.0.0.1:${OBS_DOZZLE_PORT:-8089}"
 echo ""
 echo "[+] OpenObserve services:"
 docker compose \

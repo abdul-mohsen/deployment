@@ -109,6 +109,10 @@ CONTAINER="${ZATCA_DAEMON_CONTAINER:-zatca-daemon}"
 NATS_PORT="${ZATCA_NATS_PORT:-4222}"
 NATS_ROOT="${ZATCA_NATS_DATA_ROOT:-/opt/zatca-nats}"
 
+# Export derived OTel/metrics env read-only before validation so --validate-only
+# never mutates Docker networks.
+openobserve_export_zatca_env_readonly || true
+
 [ -f "$COMPOSE_FILE" ] || fail "Compose file not found: $COMPOSE_FILE"
 if ! docker compose --env-file "$CONFIG_FILE" -f "$COMPOSE_FILE" \
     --profile zatca config --quiet; then
@@ -119,6 +123,8 @@ if $VALIDATE_ONLY; then
     info "ZATCA daemon configuration is valid."
     exit 0
 fi
+
+openobserve_prepare_zatca_env || true
 
 mkdir -p "$NATS_ROOT"
 
@@ -151,6 +157,7 @@ if [ -n "$RESOLVED_ZATCA_TENANT_DB_PREFIX" ]; then
     info "ZATCA daemon tenant DB prefix scope: $RESOLVED_ZATCA_TENANT_DB_PREFIX"
 fi
 docker compose "${compose_args[@]}"
+openobserve_reconcile_zatca_network "$CONTAINER" || true
 
 info "Waiting for $CONTAINER readiness..."
 for _ in $(seq 1 "$HEALTH_TIMEOUT_SECONDS"); do

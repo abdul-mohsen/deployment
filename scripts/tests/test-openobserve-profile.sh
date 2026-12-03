@@ -70,15 +70,37 @@ pass "OpenObserve health, retention, and resource limits are configured"
 
 for service in \
     openobserve-ui \
+    dozzle-openobserve \
     docker-socket-proxy-openobserve \
     docker-api-filter-openobserve \
     openobserve-gateway \
     alloy-openobserve \
     node-exporter-openobserve \
-    resource-exporter-openobserve; do
+    resource-exporter-openobserve \
+    nats-exporter-openobserve \
+    mysql-exporter-openobserve; do
     grep -Eq "^[[:space:]]{2}${service}:" <<<"$compose_text" \
         || fail "OpenObserve collector service is missing: ${service}"
 done
+grep -Eq 'image: amir20/dozzle:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$' <<<"$compose_text" \
+    || fail "Dozzle image is not a versioned immutable reference"
+grep -Fq '"${OBS_DOZZLE_BIND:-127.0.0.1}:${OBS_DOZZLE_PORT:-8089}:8080"' <<<"$compose_text" \
+    || fail "Dozzle host bind/port defaults are not loopback-only and configurable"
+grep -Fq 'DOCKER_HOST: tcp://docker-api-filter-openobserve:2375' <<<"$compose_text" \
+    || fail "Dozzle does not connect through the read-only Docker API filter"
+grep -Fq 'DOZZLE_NO_ANALYTICS: "true"' <<<"$compose_text" \
+    || fail "Dozzle analytics are not disabled"
+grep -Fq 'DOZZLE_ENABLE_ACTIONS: "false"' <<<"$compose_text" \
+    || fail "Dozzle container mutations are not disabled"
+grep -Fq 'DOZZLE_ENABLE_SHELL: "false"' <<<"$compose_text" \
+    || fail "Dozzle shell access is not disabled"
+if sed -n '/^  dozzle-openobserve:/,/^  [a-z0-9-]*:/p' <<<"$compose_text" | grep -Fq '/var/run/docker.sock'; then
+    fail "Dozzle must never mount /var/run/docker.sock directly"
+fi
+grep -Fq 'ZO_MEM_TABLE_MAX_SIZE:' <<<"$compose_text" \
+    || fail "OpenObserve memtable cap is missing"
+grep -Fq 'ZO_MEMORY_CACHE_MAX_SIZE:' <<<"$compose_text" \
+    || fail "OpenObserve memory cache cap is missing"
 grep -Fq './observability/openobserve-ui/nginx.conf:/etc/nginx/nginx.conf:ro' <<<"$compose_text" \
     || fail "OpenObserve UI edge configuration is not mounted read-only"
 grep -Fq 'networks: [openobserve-core, openobserve-ui]' <<<"$compose_text" \
@@ -96,8 +118,8 @@ grep -Fq -- '--stability.level=public-preview' <<<"$compose_text" \
 if sed -n '/^    ports:/,/^    expose:/p' <<<"$compose_text" | grep -Fq '5081'; then
     fail "OpenObserve gRPC/OTLP port is host-published"
 fi
-if grep -Eq '^[[:space:]]+-[[:space:]]*"?[0-9.]*:(2375|4317|4318|8080|9100):' <<<"$compose_text"; then
-    fail "OpenObserve Docker/collector/resource ports are host-published"
+if grep -Eq '^[[:space:]]+-[[:space:]]*"?[0-9.]*:(2375|4317|4318|7777|8080|9100|9104):' <<<"$compose_text"; then
+    fail "OpenObserve Docker/collector/resource/exporter ports are host-published"
 fi
 pass "collector wiring is private and all telemetry/resource ports remain unbound"
 
@@ -117,9 +139,16 @@ if [[ "$compose_config" != *'127.0.0.1:5080:5080'* ]]; then
         fail "Compose config did not resolve loopback defaults"
     fi
 fi
+if [[ "$compose_config" != *'127.0.0.1:8089:8080'* ]]; then
+    if [[ "$compose_config" != *'host_ip: 127.0.0.1'* ||
+          "$compose_config" != *'published: "8089"'* ]]; then
+        fail "Compose config did not resolve Dozzle loopback defaults"
+    fi
+fi
 if [[ "$compose_config" == *'0.0.0.0:5080:5080'* ||
+      "$compose_config" == *'0.0.0.0:8089:8080'* ||
       "$compose_config" == *'host_ip: 0.0.0.0'* ]]; then
-    fail "Compose config resolved a public OpenObserve bind by default"
+    fail "Compose config resolved a public OpenObserve or Dozzle bind by default"
 fi
 pass "OpenObserve Compose config resolves with loopback defaults"
 

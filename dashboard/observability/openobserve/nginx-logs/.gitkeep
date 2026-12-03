@@ -1,0 +1,3 @@
+# Default empty mount for optional host/Dokku Nginx log collection.
+# Set OBS_NGINX_LOG_DIR in dashboard/observability/openobserve.env (for example
+# /var/log/nginx) to ingest host Nginx JSON access and error logs.

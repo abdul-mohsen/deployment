@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,7 +26,14 @@ const (
 	maxResponseBytes    = 4 * 1024 * 1024
 )
 
-var tenantContainerPattern = regexp.MustCompile(`^/?[a-z0-9][a-z0-9-]{0,61}-(backend|frontend)(?:\.[A-Za-z0-9_.-]+)?$`)
+var (
+	approvedRoles          = []string{"backend", "frontend", "dashboard", "zatca", "nats", "dokku"}
+	tenantContainerPattern = regexp.MustCompile(`^/?([a-z0-9][a-z0-9-]{0,61})-(backend|frontend)(?:\.[A-Za-z0-9_.-]+)?$`)
+	zatcaContainerPattern  = regexp.MustCompile(`^/?zatca-daemon(?:[-.][a-z0-9-]+)?$`)
+	natsContainerPattern   = regexp.MustCompile(`^/?nats(?:[-.][a-z0-9-]+)?$`)
+	dokkuContainerPattern  = regexp.MustCompile(`^/?dokku$`)
+	exitCodePattern        = regexp.MustCompile(`^[0-9]{1,5}$`)
+)
 
 type containerSummary struct {
 	ID     string            `json:"Id"`
@@ -36,8 +45,43 @@ type containerSummary struct {
 type containerInspect struct {
 	RestartCount int `json:"RestartCount"`
 	State        struct {
-		Running bool `json:"Running"`
+		Status     string `json:"Status"`
+		Running    bool   `json:"Running"`
+		OOMKilled  bool   `json:"OOMKilled"`
+		ExitCode   int    `json:"ExitCode"`
+		FinishedAt string `json:"FinishedAt"`
 	} `json:"State"`
+}
+
+type dockerEvent struct {
+	Type   string `json:"Type"`
+	Action string `json:"Action"`
+	Time   int64  `json:"time"`
+	Actor  struct {
+		ID         string            `json:"ID"`
+		Attributes map[string]string `json:"Attributes"`
+	} `json:"Actor"`
+}
+
+type lifecycleEvent struct {
+	EventTime    string `json:"event_time"`
+	EventType    string `json:"event_type"`
+	Severity     string `json:"severity"`
+	Component    string `json:"component"`
+	Operation    string `json:"operation"`
+	Outcome      string `json:"outcome"`
+	ErrorCode    string `json:"error_code"`
+	ErrorType    string `json:"error_type"`
+	ResourceType string `json:"resource_type"`
+	Tenant       string `json:"tenant,omitempty"`
+}
+
+type observedState struct {
+	restartCount int
+	oomKilled    bool
+	exitCode     int
+	finishedAt   string
+	exited       bool
 }
 
 type cpuUsage struct {
@@ -75,10 +119,14 @@ type roleMetrics struct {
 	networkTxBytes uint64
 	running        uint64
 	containers     uint64
+	oomKilled      uint64
+	exitedNonZero  uint64
 }
 
 type snapshot struct {
 	roles            map[string]roleMetrics
+	oomKills         map[string]uint64
+	nonZeroExits     map[string]uint64
 	allowlisted      uint64
 	scrapeErrors     uint64
 	lastSuccess      time.Time
@@ -87,8 +135,9 @@ type snapshot struct {
 }
 
 type dockerClient struct {
-	baseURL string
-	client  *http.Client
+	baseURL      string
+	client       *http.Client
+	streamClient *http.Client
 }
 
 func newDockerClient(rawURL string) (*dockerClient, error) {
@@ -99,6 +148,11 @@ func newDockerClient(rawURL string) (*dockerClient, error) {
 	return &dockerClient{
 		baseURL: strings.TrimRight(parsed.String(), "/"),
 		client:  &http.Client{Timeout: 5 * time.Second},
+		streamClient: &http.Client{
+			Transport: &http.Transport{
+				ResponseHeaderTimeout: 10 * time.Second,
+			},
+		},
 	}, nil
 }
 
@@ -123,6 +177,28 @@ func (c *dockerClient) get(ctx context.Context, path string, target any) error {
 	return nil
 }
 
+func (c *dockerClient) openEvents(ctx context.Context) (io.ReadCloser, error) {
+	eventsPath := `/events?filters=` + url.QueryEscape(`{"type":["container"]}`)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+eventsPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	client := c.streamClient
+	if client == nil {
+		client = c.client
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 512))
+		_ = response.Body.Close()
+		return nil, fmt.Errorf("Docker events API returned status %d", response.StatusCode)
+	}
+	return response.Body, nil
+}
+
 func (c *dockerClient) list(ctx context.Context) ([]containerSummary, error) {
 	var containers []containerSummary
 	if err := c.get(ctx, "/containers/json?all=1", &containers); err != nil {
@@ -143,27 +219,90 @@ func (c *dockerClient) stats(ctx context.Context, id string) (containerStats, er
 	return stats, err
 }
 
-func roleForContainer(container containerSummary) (string, bool) {
-	if container.Labels != nil && container.Labels["com.ifritah.observability"] == "dashboard" {
-		return "dashboard", true
+func classifyNameAndLabels(names []string, labels map[string]string) (string, string, bool) {
+	if labels != nil && labels["com.ifritah.observability"] == "dashboard" {
+		return "dashboard", "", true
 	}
-	for _, rawName := range container.Names {
-		name := strings.TrimPrefix(rawName, "/")
-		matches := tenantContainerPattern.FindStringSubmatch(name)
-		if len(matches) == 2 {
-			return matches[1], true
+	if labels != nil {
+		appName := labels["com.dokku.app-name"]
+		if matches := tenantContainerPattern.FindStringSubmatch(appName); len(matches) == 3 {
+			return matches[2], matches[1], true
 		}
 	}
-	return "", false
+	for _, rawName := range names {
+		name := strings.TrimPrefix(rawName, "/")
+		if matches := tenantContainerPattern.FindStringSubmatch(name); len(matches) == 3 {
+			return matches[2], matches[1], true
+		}
+		if zatcaContainerPattern.MatchString(name) {
+			return "zatca", "", true
+		}
+		if natsContainerPattern.MatchString(name) {
+			return "nats", "", true
+		}
+		if dokkuContainerPattern.MatchString(name) {
+			return "dokku", "", true
+		}
+	}
+	return "", "", false
+}
+
+func roleForContainer(container containerSummary) (string, bool) {
+	role, _, ok := classifyNameAndLabels(container.Names, container.Labels)
+	return role, ok
+}
+
+func emptyRolesMap() map[string]roleMetrics {
+	roles := make(map[string]roleMetrics, len(approvedRoles))
+	for _, role := range approvedRoles {
+		roles[role] = roleMetrics{}
+	}
+	return roles
+}
+
+func emptyRoleCounters() map[string]uint64 {
+	counts := make(map[string]uint64, len(approvedRoles))
+	for _, role := range approvedRoles {
+		counts[role] = 0
+	}
+	return counts
+}
+
+func cloneRolesMap(src map[string]roleMetrics) map[string]roleMetrics {
+	roles := emptyRolesMap()
+	for role, metrics := range src {
+		roles[role] = metrics
+	}
+	return roles
+}
+
+func cloneRoleCounters(src map[string]uint64) map[string]uint64 {
+	counts := emptyRoleCounters()
+	for role, value := range src {
+		counts[role] = value
+	}
+	return counts
+}
+
+func cloneSnapshot(src snapshot) snapshot {
+	copied := src
+	copied.roles = cloneRolesMap(src.roles)
+	copied.oomKills = cloneRoleCounters(src.oomKills)
+	copied.nonZeroExits = cloneRoleCounters(src.nonZeroExits)
+	return copied
 }
 
 type exporter struct {
 	client       *dockerClient
 	listenAddr   string
 	pollInterval time.Duration
+	eventOut     io.Writer
+	eventMu      sync.Mutex
 
-	mu       sync.RWMutex
-	snapshot snapshot
+	mu            sync.RWMutex
+	snapshot      snapshot
+	observed      map[string]observedState
+	eventRecorded map[string]time.Time
 }
 
 func newExporter() (*exporter, error) {
@@ -179,41 +318,220 @@ func newExporter() (*exporter, error) {
 		client:       client,
 		listenAddr:   envOrDefault("LISTEN_ADDR", defaultListenAddr),
 		pollInterval: pollInterval,
+		eventOut:     os.Stdout,
 		snapshot: snapshot{
-			roles: map[string]roleMetrics{
-				"backend":   {},
-				"frontend":  {},
-				"dashboard": {},
-			},
+			roles:        emptyRolesMap(),
+			oomKills:     emptyRoleCounters(),
+			nonZeroExits: emptyRoleCounters(),
 		},
+		observed:      make(map[string]observedState),
+		eventRecorded: make(map[string]time.Time),
 	}, nil
 }
 
-func (e *exporter) collect(ctx context.Context) snapshot {
-	roles := map[string]roleMetrics{
-		"backend":   {},
-		"frontend":  {},
-		"dashboard": {},
+func (e *exporter) emitEvent(ev lifecycleEvent) {
+	if ev.EventTime == "" {
+		ev.EventTime = time.Now().UTC().Format(time.RFC3339Nano)
 	}
+	encoded, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	out := e.eventOut
+	if out == nil {
+		out = os.Stdout
+	}
+	e.eventMu.Lock()
+	_, _ = out.Write(append(encoded, '\n'))
+	e.eventMu.Unlock()
+}
+
+func (e *exporter) markEventRecordedLocked(key string, now time.Time) {
+	if e.eventRecorded == nil {
+		e.eventRecorded = make(map[string]time.Time)
+	}
+	e.eventRecorded[key] = now
+	if len(e.eventRecorded) > 2048 {
+		cutoff := now.Add(-2 * time.Minute)
+		for k, ts := range e.eventRecorded {
+			if ts.Before(cutoff) {
+				delete(e.eventRecorded, k)
+			}
+		}
+	}
+}
+
+func (e *exporter) recentlyRecordedLocked(key string, now time.Time) bool {
+	if e.eventRecorded == nil {
+		return false
+	}
+	ts, ok := e.eventRecorded[key]
+	return ok && now.Sub(ts) < 2*time.Minute
+}
+
+func (e *exporter) handleDockerEvent(ev dockerEvent) {
+	if ev.Type != "container" {
+		return
+	}
+	var names []string
+	if ev.Actor.Attributes != nil {
+		if name := strings.TrimSpace(ev.Actor.Attributes["name"]); name != "" {
+			names = append(names, name)
+		}
+	}
+	role, tenant, ok := classifyNameAndLabels(names, ev.Actor.Attributes)
+	if !ok {
+		return
+	}
+	now := time.Now().UTC()
+	eventTime := now.Format(time.RFC3339Nano)
+	if ev.Time > 0 {
+		eventTime = time.Unix(ev.Time, 0).UTC().Format(time.RFC3339Nano)
+	}
+
+	switch {
+	case ev.Action == "oom":
+		e.mu.Lock()
+		nextOOM := cloneRoleCounters(e.snapshot.oomKills)
+		nextOOM[role]++
+		e.snapshot.oomKills = nextOOM
+		e.markEventRecordedLocked("oom:"+ev.Actor.ID, now)
+		e.mu.Unlock()
+		e.emitEvent(lifecycleEvent{
+			EventTime:    eventTime,
+			EventType:    "container.oom_killed",
+			Severity:     "error",
+			Component:    "docker",
+			Operation:    "container.lifecycle",
+			Outcome:      "failure",
+			ErrorCode:    "container_oom_killed",
+			ErrorType:    "oom_killed",
+			ResourceType: role,
+			Tenant:       tenant,
+		})
+	case ev.Action == "die":
+		rawCode := ""
+		if ev.Actor.Attributes != nil {
+			rawCode = strings.TrimSpace(ev.Actor.Attributes["exitCode"])
+		}
+		if rawCode == "" || rawCode == "0" || !exitCodePattern.MatchString(rawCode) {
+			return
+		}
+		e.mu.Lock()
+		nextExits := cloneRoleCounters(e.snapshot.nonZeroExits)
+		nextExits[role]++
+		e.snapshot.nonZeroExits = nextExits
+		e.markEventRecordedLocked("die:"+ev.Actor.ID, now)
+		e.mu.Unlock()
+		e.emitEvent(lifecycleEvent{
+			EventTime:    eventTime,
+			EventType:    "container.exited_nonzero",
+			Severity:     "error",
+			Component:    "docker",
+			Operation:    "container.lifecycle",
+			Outcome:      "failure",
+			ErrorCode:    "container_exit_nonzero",
+			ErrorType:    "exit_code_" + rawCode,
+			ResourceType: role,
+			Tenant:       tenant,
+		})
+	case ev.Action == "health_status: unhealthy":
+		e.emitEvent(lifecycleEvent{
+			EventTime:    eventTime,
+			EventType:    "container.unhealthy",
+			Severity:     "warn",
+			Component:    "docker",
+			Operation:    "container.lifecycle",
+			Outcome:      "degraded",
+			ErrorCode:    "container_unhealthy",
+			ErrorType:    "health_unhealthy",
+			ResourceType: role,
+			Tenant:       tenant,
+		})
+	}
+}
+
+func (e *exporter) watchEvents(ctx context.Context) {
+	backoff := 2 * time.Second
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		stream, err := e.client.openEvents(ctx)
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 30*time.Second {
+				backoff *= 2
+				if backoff > 30*time.Second {
+					backoff = 30 * time.Second
+				}
+			}
+			continue
+		}
+
+		backoff = 2 * time.Second
+		scanner := bufio.NewScanner(stream)
+		scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
+		for scanner.Scan() {
+			var ev dockerEvent
+			if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+				continue
+			}
+			e.handleDockerEvent(ev)
+		}
+		_ = stream.Close()
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+	}
+}
+
+func (e *exporter) collect(ctx context.Context) snapshot {
+	roles := emptyRolesMap()
 	containers, err := e.client.list(ctx)
 	if err != nil {
 		e.mu.Lock()
 		e.snapshot.scrapeErrors++
 		e.snapshot.lastErrorUnix = time.Now().Unix()
 		e.snapshot.lastErrorMessage = "docker_list_failed"
-		current := e.snapshot
+		current := cloneSnapshot(e.snapshot)
 		e.mu.Unlock()
 		return current
 	}
 
+	now := time.Now().UTC()
 	var allowlisted uint64
 	var pollErrors uint64
+	seenIDs := make(map[string]struct{}, len(containers))
+	var pendingEvents []lifecycleEvent
+	newOOMKills := make(map[string]uint64)
+	newNonZeroExits := make(map[string]uint64)
+	nextObserved := make(map[string]observedState, len(containers))
+
+	e.mu.RLock()
+	prevObserved := make(map[string]observedState, len(e.observed))
+	for k, v := range e.observed {
+		prevObserved[k] = v
+	}
+	e.mu.RUnlock()
+
 	for _, container := range containers {
-		role, ok := roleForContainer(container)
+		role, tenant, ok := classifyNameAndLabels(container.Names, container.Labels)
 		if !ok {
 			continue
 		}
 		allowlisted++
+		seenIDs[container.ID] = struct{}{}
 		current := roles[role]
 		current.containers++
 
@@ -222,6 +540,73 @@ func (e *exporter) collect(ctx context.Context) snapshot {
 			current.restarts += uint64(maxInt(inspect.RestartCount, 0))
 			if inspect.State.Running {
 				current.running++
+			}
+			if inspect.State.OOMKilled {
+				current.oomKilled++
+			}
+			exitedNonZero := !inspect.State.Running && inspect.State.ExitCode != 0
+			if exitedNonZero {
+				current.exitedNonZero++
+			}
+
+			prev, hadPrev := prevObserved[container.ID]
+			stateNow := observedState{
+				restartCount: inspect.RestartCount,
+				oomKilled:    inspect.State.OOMKilled,
+				exitCode:     inspect.State.ExitCode,
+				finishedAt:   inspect.State.FinishedAt,
+				exited:       exitedNonZero,
+			}
+			nextObserved[container.ID] = stateNow
+
+			e.mu.RLock()
+			oomAlreadyLogged := e.recentlyRecordedLocked("oom:"+container.ID, now)
+			dieAlreadyLogged := e.recentlyRecordedLocked("die:"+container.ID, now)
+			e.mu.RUnlock()
+
+			if inspect.State.OOMKilled && (!hadPrev || !prev.oomKilled || (inspect.State.FinishedAt != "" && inspect.State.FinishedAt != prev.finishedAt)) && !oomAlreadyLogged {
+				newOOMKills[role]++
+				pendingEvents = append(pendingEvents, lifecycleEvent{
+					EventTime:    now.Format(time.RFC3339Nano),
+					EventType:    "container.oom_killed",
+					Severity:     "error",
+					Component:    "docker",
+					Operation:    "container.lifecycle",
+					Outcome:      "failure",
+					ErrorCode:    "container_oom_killed",
+					ErrorType:    "oom_killed",
+					ResourceType: role,
+					Tenant:       tenant,
+				})
+			}
+			if exitedNonZero && (!hadPrev || !prev.exited || (inspect.State.FinishedAt != "" && inspect.State.FinishedAt != prev.finishedAt)) && !dieAlreadyLogged {
+				newNonZeroExits[role]++
+				pendingEvents = append(pendingEvents, lifecycleEvent{
+					EventTime:    now.Format(time.RFC3339Nano),
+					EventType:    "container.exited_nonzero",
+					Severity:     "error",
+					Component:    "docker",
+					Operation:    "container.lifecycle",
+					Outcome:      "failure",
+					ErrorCode:    "container_exit_nonzero",
+					ErrorType:    "exit_code_" + strconv.Itoa(inspect.State.ExitCode),
+					ResourceType: role,
+					Tenant:       tenant,
+				})
+			}
+			if hadPrev && inspect.RestartCount > prev.restartCount {
+				pendingEvents = append(pendingEvents, lifecycleEvent{
+					EventTime:    now.Format(time.RFC3339Nano),
+					EventType:    "container.restarted",
+					Severity:     "warn",
+					Component:    "docker",
+					Operation:    "container.lifecycle",
+					Outcome:      "degraded",
+					ErrorCode:    "container_restart_detected",
+					ErrorType:    "restart_detected",
+					ResourceType: role,
+					Tenant:       tenant,
+				})
 			}
 		} else {
 			pollErrors++
@@ -249,23 +634,39 @@ func (e *exporter) collect(ctx context.Context) snapshot {
 		roles[role] = current
 	}
 
-	current := snapshot{
-		roles:       roles,
-		allowlisted: allowlisted,
-		lastSuccess: time.Now().UTC(),
-	}
 	e.mu.Lock()
-	current.scrapeErrors = e.snapshot.scrapeErrors
-	current.lastErrorUnix = e.snapshot.lastErrorUnix
-	current.lastErrorMessage = e.snapshot.lastErrorMessage
+	oomCopy := cloneRoleCounters(e.snapshot.oomKills)
+	for role, delta := range newOOMKills {
+		oomCopy[role] += delta
+	}
+	nonZeroCopy := cloneRoleCounters(e.snapshot.nonZeroExits)
+	for role, delta := range newNonZeroExits {
+		nonZeroCopy[role] += delta
+	}
+	current := snapshot{
+		roles:            roles,
+		oomKills:         oomCopy,
+		nonZeroExits:     nonZeroCopy,
+		allowlisted:      allowlisted,
+		lastSuccess:      now,
+		scrapeErrors:     e.snapshot.scrapeErrors,
+		lastErrorUnix:    e.snapshot.lastErrorUnix,
+		lastErrorMessage: e.snapshot.lastErrorMessage,
+	}
 	if pollErrors > 0 {
 		current.scrapeErrors += pollErrors
-		current.lastErrorUnix = time.Now().Unix()
+		current.lastErrorUnix = now.Unix()
 		current.lastErrorMessage = "docker_container_collection_failed"
 	}
 	e.snapshot = current
+	e.observed = nextObserved
+	returned := cloneSnapshot(current)
 	e.mu.Unlock()
-	return current
+
+	for _, ev := range pendingEvents {
+		e.emitEvent(ev)
+	}
+	return returned
 }
 
 func cpuRatio(stats containerStats) float64 {
@@ -318,7 +719,7 @@ func (e *exporter) poll(ctx context.Context) {
 
 func (e *exporter) metricsHandler(w http.ResponseWriter, _ *http.Request) {
 	e.mu.RLock()
-	current := e.snapshot
+	current := cloneSnapshot(e.snapshot)
 	e.mu.RUnlock()
 
 	var builder strings.Builder
@@ -349,7 +750,15 @@ func (e *exporter) metricsHandler(w http.ResponseWriter, _ *http.Request) {
 	builder.WriteString("# TYPE ifritah_container_running gauge\n")
 	builder.WriteString("# HELP ifritah_container_count Number of allow-listed containers by approved role.\n")
 	builder.WriteString("# TYPE ifritah_container_count gauge\n")
-	for _, role := range []string{"backend", "frontend", "dashboard"} {
+	builder.WriteString("# HELP ifritah_container_oom_killed Number of allow-listed containers whose last state reported OOMKilled.\n")
+	builder.WriteString("# TYPE ifritah_container_oom_killed gauge\n")
+	builder.WriteString("# HELP ifritah_container_exited_nonzero Number of allow-listed containers currently exited with a non-zero exit code.\n")
+	builder.WriteString("# TYPE ifritah_container_exited_nonzero gauge\n")
+	builder.WriteString("# HELP ifritah_container_oom_kills_total Cumulative OOM kills observed across allow-listed containers by approved role.\n")
+	builder.WriteString("# TYPE ifritah_container_oom_kills_total counter\n")
+	builder.WriteString("# HELP ifritah_container_nonzero_exits_total Cumulative non-zero container exits observed across allow-listed containers by approved role.\n")
+	builder.WriteString("# TYPE ifritah_container_nonzero_exits_total counter\n")
+	for _, role := range approvedRoles {
 		values := current.roles[role]
 		label := fmt.Sprintf(`{container_role=%q}`, role)
 		fmt.Fprintf(&builder, "ifritah_container_cpu_usage_ratio%s %.6f\n", label, values.cpuRatio)
@@ -359,6 +768,10 @@ func (e *exporter) metricsHandler(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(&builder, "ifritah_container_network_transmit_bytes_total%s %d\n", label, values.networkTxBytes)
 		fmt.Fprintf(&builder, "ifritah_container_running%s %d\n", label, values.running)
 		fmt.Fprintf(&builder, "ifritah_container_count%s %d\n", label, values.containers)
+		fmt.Fprintf(&builder, "ifritah_container_oom_killed%s %d\n", label, values.oomKilled)
+		fmt.Fprintf(&builder, "ifritah_container_exited_nonzero%s %d\n", label, values.exitedNonZero)
+		fmt.Fprintf(&builder, "ifritah_container_oom_kills_total%s %d\n", label, current.oomKills[role])
+		fmt.Fprintf(&builder, "ifritah_container_nonzero_exits_total%s %d\n", label, current.nonZeroExits[role])
 	}
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
@@ -383,6 +796,7 @@ func (e *exporter) run(ctx context.Context) error {
 	}
 
 	go e.poll(ctx)
+	go e.watchEvents(ctx)
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.ListenAndServe() }()
 

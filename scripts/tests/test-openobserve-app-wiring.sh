@@ -79,6 +79,25 @@ grep -Fq 'OTEL_SERVICE_NAME=ifritah-${component}' scripts/lib.sh \
     || fail "service name wiring is missing"
 grep -Fq 'OTEL_BSP_MAX_QUEUE_SIZE=' scripts/lib.sh \
     || fail "bounded OTEL queue default is missing"
+for key in \
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT \
+    OTEL_EXPORTER_OTLP_TRACES_PROTOCOL \
+    OTEL_EXPORTER_OTLP_HEADERS \
+    OTEL_SERVICE_NAME \
+    OTEL_RESOURCE_ATTRIBUTES \
+    OTEL_PROPAGATORS \
+    METRICS_TOKEN; do
+    grep -Fq "${key}:" dashboard/docker-compose.zatca.yml \
+        || fail "ZATCA Compose overlay missing opt-in telemetry pass-through: ${key}"
+done
+grep -Fq 'openobserve_export_zatca_env_readonly' scripts/setup-zatca-daemon.sh \
+    || fail "ZATCA daemon setup does not call read-only OTel env helper before validation"
+grep -Fq 'openobserve_export_zatca_env_readonly' scripts/verify-zatca-environment.sh \
+    || fail "ZATCA environment verifier does not call read-only OTel env helper before Compose parity"
+grep -Fq 'openobserve_prepare_zatca_env' scripts/setup-zatca-daemon.sh \
+    || fail "ZATCA daemon setup does not call fail-open OTel env helper"
+grep -Fq 'openobserve_reconcile_zatca_network' scripts/setup-zatca-daemon.sh \
+    || fail "ZATCA daemon setup does not reconcile private observability network"
 if grep -Eq 'ZO_ROOT_USER|OPENOBSERVE_(USER|PASSWORD|AUTH)' scripts/lib.sh; then
     fail "tenant wiring contains direct OpenObserve credentials"
 fi
@@ -283,6 +302,52 @@ openobserve_reconcile_tenant_apps acme
 [ "${TEST_NETWORKS["acme-backend"]}" = "existing-backend-network post-enable-backend-network" ] \
     || fail "retry did not remove only the approved backend network"
 pass "network setter failures retain capture state until restoration succeeds"
+
+# ZATCA daemon OTel read-only helper must remain inert when disabled, make
+# zero Docker mutations, and populate bounded private OTLP vars when enabled.
+unset ZATCA_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT ZATCA_OTEL_EXPORTER_OTLP_HEADERS ZATCA_METRICS_TOKEN
+OPENOBSERVE_TENANT_TELEMETRY_ENABLED=false
+openobserve_export_zatca_env_readonly
+[ -z "${ZATCA_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}" ] \
+    || fail "disabled telemetry unexpectedly set ZATCA OTLP endpoint"
+OPENOBSERVE_TENANT_TELEMETRY_ENABLED=true
+OPENOBSERVE_TENANT_OTLP_TOKEN=deployment-token-123456
+docker_log_before="$(wc -l < "$OPENOBSERVE_TEST_LOG")"
+openobserve_export_zatca_env_readonly
+docker_log_after="$(wc -l < "$OPENOBSERVE_TEST_LOG")"
+[ "$docker_log_before" -eq "$docker_log_after" ] \
+    || fail "read-only ZATCA OTel helper unexpectedly invoked Docker"
+[ "${ZATCA_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}" = "http://alloy-openobserve:4318/v1/traces" ] \
+    || fail "enabled telemetry did not set private ZATCA OTLP endpoint"
+[[ "${ZATCA_OTEL_EXPORTER_OTLP_HEADERS:-}" == "Authorization=Basic "* ]] \
+    || fail "enabled telemetry did not set ZATCA OTLP auth header"
+[ "${ZATCA_METRICS_TOKEN:-}" = "deployment-token-123456" ] \
+    || fail "enabled telemetry did not set ZATCA metrics token"
+pass "ZATCA daemon OTel env wiring is opt-in, read-only for validation, and fail-open"
+
+# Disabling ZATCA telemetry must disconnect both ingest and exporters networks.
+OPENOBSERVE_TENANT_TELEMETRY_ENABLED=false
+docker() {
+    case "${1:-} ${2:-}" in
+        "ps -q") printf 'zatca-cid-1\n' ;;
+        "network inspect")
+            if [[ "$*" == *"--format"* ]]; then
+                printf 'zatca-cid-1\n'
+            fi
+            return 0
+            ;;
+        "network disconnect")
+            printf '%s\n' "$*" >> "$OPENOBSERVE_TEST_LOG"
+            return 0
+            ;;
+    esac
+}
+openobserve_reconcile_zatca_network zatca-daemon
+grep -Fq 'network disconnect ifritah-observability-openobserve-ingest zatca-cid-1' "$OPENOBSERVE_TEST_LOG" \
+    || fail "disable reconciliation did not disconnect zatca-daemon from ingest network"
+grep -Fq 'network disconnect ifritah-observability-openobserve-exporters zatca-cid-1' "$OPENOBSERVE_TEST_LOG" \
+    || fail "disable reconciliation did not disconnect zatca-daemon from exporters network"
+pass "disabling ZATCA telemetry disconnects both ingest and exporters networks"
 
 echo
 echo "ALL OPENOBSERVE APPLICATION WIRING TESTS PASSED"

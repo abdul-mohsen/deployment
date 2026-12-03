@@ -56,9 +56,12 @@ BIN="$TEST_ROOT/bin"
 OUTPUT="$TEST_ROOT/output"
 DOCKER_LOG="$TEST_ROOT/docker.log"
 MYSQL_LOG="$TEST_ROOT/mysql.log"
+NSENTER_LOG="$TEST_ROOT/nsenter.log"
 MOCK_HOME_DEFAULT="$TEST_ROOT/home"
 COMPOSE_JSON_FILE="$TEST_ROOT/compose.json"
 RUNNING_ENV_FILE="$TEST_ROOT/running-env.json"
+DEPLOYED_APP_ENV_FILE="$TEST_ROOT/deployed-app-env.json"
+MOCK_NATS_SERVER_ENV_FILE_PATH="$TEST_ROOT/nats-server-env.json"
 DAEMON_REPORT_FILE="$TEST_ROOT/daemon-report.json"
 MOCK_VALID_IMAGE_ID="sha256:$(printf '%064d' 0 | tr '0' 'a')"
 MOCK_STALE_IMAGE_ID="sha256:$(printf '%064d' 0 | tr '0' 'b')"
@@ -433,8 +436,17 @@ case "${1:-}" in
         esac
         ;;
     ps)
-        if [ -n "${MOCK_DOCKER_PS:-}" ]; then
-            printf '%s\n' "$MOCK_DOCKER_PS"
+        if [ "${MOCK_DOCKER_UNREACHABLE:-0}" = "1" ]; then
+            printf '%s\n' 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock.' >&2
+            exit 1
+        fi
+        if [[ " $* " == *" --filter "* ]]; then
+            if [ -n "${MOCK_DEPLOYED_APP_CID:-}" ] &&
+                { [[ " $* " == *"com.dokku.app-name=acme-backend"* ]] || [[ " $* " == *"name=^acme-backend"* ]]; }; then
+                printf '%s\n' "$MOCK_DEPLOYED_APP_CID"
+            fi
+        elif [ -n "${MOCK_DOCKER_PS:-}" ]; then
+            printf '%b\n' "$MOCK_DOCKER_PS"
         fi
         ;;
     port)
@@ -468,17 +480,118 @@ case "${1:-}" in
                     printf '%s\n' "${MOCK_TENANT_DOCKER_OPTS---add-host=host.docker.internal:host-gateway}"
                     ;;
             esac
+        elif [ "${2:-}" = "-i" ] && [ -n "${MOCK_DEPLOYED_APP_CID:-}" ] && [ "${3:-}" = "$MOCK_DEPLOYED_APP_CID" ]; then
+            # Mock Tier 2: docker exec -i <cid> sh -c '... exec nc ...' _ <host> <port> <timeout>
+            nc_host="${8:-}"
+            nc_port="${9:-}"
+            case "${MOCK_EXEC_NC_MODE:-bridge}" in
+                missing)
+                    exit 127
+                    ;;
+                refused)
+                    printf 'nc: connect to %s port %s (tcp) failed: Connection refused\n' "$nc_host" "$nc_port" >&2
+                    exit 1
+                    ;;
+                dns_failed)
+                    printf "nc: bad address '%s'\n" "$nc_host" >&2
+                    exit 1
+                    ;;
+                bridge)
+                    python3 -c '
+import os, select, socket, sys
+
+port = int(sys.argv[1])
+try:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+except ConnectionRefusedError:
+    sys.stderr.write(f"nc: connect to 127.0.0.1 port {port} failed: Connection refused\n")
+    raise SystemExit(1)
+except OSError as exc:
+    sys.stderr.write(f"nc: {exc}\n")
+    raise SystemExit(1)
+
+stdin_fd = sys.stdin.fileno()
+stdout_fd = sys.stdout.fileno()
+stdin_open = True
+try:
+    while True:
+        rlist = [sock] + ([stdin_fd] if stdin_open else [])
+        ready, _, _ = select.select(rlist, [], [], 5.0)
+        if not ready:
+            break
+        if stdin_fd in ready:
+            data = os.read(stdin_fd, 4096)
+            if not data:
+                stdin_open = False
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+            else:
+                sock.sendall(data)
+        if sock in ready:
+            data = sock.recv(4096)
+            if not data:
+                break
+            os.write(stdout_fd, data)
+finally:
+    sock.close()
+' "$nc_port"
+                    ;;
+            esac
+        elif [ -n "${MOCK_DEPLOYED_APP_CID:-}" ] && [ "${2:-}" = "$MOCK_DEPLOYED_APP_CID" ] && [ "${3:-}" = "cat" ] && [ "${4:-}" = "/etc/hosts" ]; then
+            if [ "${MOCK_DEPLOYED_APP_ETC_HOSTS_FAIL:-0}" = "1" ]; then
+                exit 1
+            fi
+            printf '%b\n' "${MOCK_DEPLOYED_APP_ETC_HOSTS:-127.0.0.1 localhost\n172.17.0.1 host.docker.internal}"
         fi
         ;;
     inspect)
-        [ "${INSPECT_FAIL:-0}" = "0" ] || exit 31
         format="${3:-}"
+        target="${!#}"
+        if [ -n "${MOCK_DEPLOYED_APP_CID:-}" ] && [ "$target" = "$MOCK_DEPLOYED_APP_CID" ]; then
+            case "$format" in
+                *"{{.Name}}"*)
+                    printf '/%s\n' "${MOCK_DEPLOYED_APP_NAME:-acme-backend.web.1}"
+                    ;;
+                *"{{.State.Pid}}"*)
+                    printf '%s\n' "${MOCK_DEPLOYED_APP_PID:-4242}"
+                    ;;
+                *".HostConfig.ExtraHosts"*)
+                    printf '%s\n' "${MOCK_DEPLOYED_APP_EXTRA_HOSTS:-[\"host.docker.internal:host-gateway\"]}"
+                    ;;
+                *".Config.Env"*)
+                    cat "$DEPLOYED_APP_ENV_FILE"
+                    ;;
+                *".Gateway"*)
+                    printf '%s\n' "${MOCK_DEPLOYED_APP_GATEWAY:-172.17.0.1}"
+                    ;;
+                *)
+                    exit 32
+                    ;;
+            esac
+            exit 0
+        fi
+        if [ "$target" != "zatca-daemon-verify-test" ] && [ "$target" != "${MOCK_DEPLOYED_NATS_CONTAINER:-}" ]; then
+            exit 1
+        fi
+        [ "${INSPECT_FAIL:-0}" = "0" ] || exit 31
         case "$format" in
             *".Config.Env"*)
-                cat "$RUNNING_ENV_FILE"
+                cat "${MOCK_NATS_SERVER_ENV_FILE:-$RUNNING_ENV_FILE}"
                 ;;
             *".State.Running"*)
                 printf '%s\n' "${RUNNING_STATE:-true}"
+                ;;
+            *".NetworkSettings.Ports"*)
+                if [ -n "${MOCK_NATS_PORTS_JSON:-}" ]; then
+                    printf '%s\n' "$MOCK_NATS_PORTS_JSON"
+                else
+                    printf '{"4222/tcp":[{"HostIp":"0.0.0.0","HostPort":"%s"}]}\n' "${MOCK_NATS_PORT:-4222}"
+                fi
+                ;;
+            *".HostConfig.NetworkMode"*)
+                printf '%s\n' "${MOCK_NATS_NETMODE:-bridge}"
                 ;;
             *".Image"*)
                 printf '%s\n' "${MOCK_RUNNING_IMAGE_ID:-sha256:$(printf '%064d' 0 | tr '0' 'a')}"
@@ -529,6 +642,45 @@ case "${1:-}" in
         ;;
 esac
 DOCKER
+
+cat > "$BIN/nsenter" <<'NSENTER'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%q ' "$@" >> "${NSENTER_LOG:?}"
+printf '\n' >> "$NSENTER_LOG"
+
+if [ "${MOCK_NSENTER_MODE:-denied}" != "ok" ]; then
+    exit 1
+fi
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -t) shift 2 ;;
+        -n) shift ;;
+        --) shift; break ;;
+        *) shift ;;
+    esac
+done
+
+if [ "${1:-}" = "true" ]; then
+    exit 0
+fi
+
+if [ "${1:-}" = "python3" ]; then
+    # Remap mocked container gateway IP (e.g. 172.17.0.1) to 127.0.0.1 for local mock NATS server
+    args=()
+    for a in "$@"; do
+        if [ -n "${MOCK_NSENTER_REMAP_IP:-}" ] && [ "$a" = "$MOCK_NSENTER_REMAP_IP" ]; then
+            args+=("127.0.0.1")
+        else
+            args+=("$a")
+        fi
+    done
+    exec "${args[@]}"
+fi
+
+exec "$@"
+NSENTER
 
 cat > "$BIN/curl" <<'CURL'
 #!/usr/bin/env bash
@@ -705,7 +857,7 @@ case "$sql" in
 esac
 MYSQL
 
-chmod +x "$BIN/docker" "$BIN/curl" "$BIN/mysql"
+chmod +x "$BIN/docker" "$BIN/nsenter" "$BIN/curl" "$BIN/mysql"
 write_config "$TEST_REPO/config.env"
 write_config "$TEST_ROOT/alternate.env"
 write_config "$TEST_REPO/.env"
@@ -713,11 +865,28 @@ write_compose_json
 write_running_env
 write_pass_report
 
+write_deployed_app_env() {
+    local url="${1:-nats://host.docker.internal:${MOCK_NATS_PORT}}"
+    local user="${2:-daemon-user}"
+    local pass="${3:-NATS_PASSWORD_FIXTURE}"
+    local dbname="${4:-tenant_dev_acme}"
+    python3 - "$DEPLOYED_APP_ENV_FILE" "$url" "$user" "$pass" "$dbname" <<'PY'
+import json, sys
+out, url, user, pw, db = sys.argv[1:6]
+items = [f"NATS_URL={url}", f"NATS_USER={user}", f"NATS_PASSWORD={pw}"]
+if db:
+    items.append(f"DBNAME={db}")
+json.dump(items, open(out, "w", encoding="utf-8"))
+PY
+}
+
 reset_mocks() {
     : > "$DOCKER_LOG"
     : > "$MYSQL_LOG"
+    : > "$NSENTER_LOG"
     write_compose_json
     write_running_env
+    write_deployed_app_env
     write_pass_report
     cp scripts/health-zatca-daemon.sh "$TEST_REPO/scripts/health-zatca-daemon.sh"
     COMPOSE_VALIDATE_FAIL=0
@@ -734,7 +903,22 @@ reset_mocks() {
     CURL_HEALTH_CURL_CODE=0
     CURL_JSZ_FAIL=0
     CURL_JSZ_MODE=healthy
+    MOCK_DOCKER_UNREACHABLE=0
     MOCK_DOCKER_PS=""
+    MOCK_DEPLOYED_NATS_CONTAINER=""
+    MOCK_NATS_PORTS_JSON=""
+    MOCK_NATS_NETMODE="bridge"
+    MOCK_NATS_SERVER_ENV_FILE=""
+    MOCK_DEPLOYED_APP_CID=""
+    MOCK_DEPLOYED_APP_NAME="acme-backend.web.1"
+    MOCK_DEPLOYED_APP_PID="4242"
+    MOCK_DEPLOYED_APP_EXTRA_HOSTS='["host.docker.internal:host-gateway"]'
+    MOCK_DEPLOYED_APP_ETC_HOSTS='127.0.0.1 localhost\n172.17.0.1 host.docker.internal'
+    MOCK_DEPLOYED_APP_ETC_HOSTS_FAIL=0
+    MOCK_DEPLOYED_APP_GATEWAY="172.17.0.1"
+    MOCK_EXEC_NC_MODE="bridge"
+    MOCK_NSENTER_MODE="denied"
+    MOCK_NSENTER_REMAP_IP="172.17.0.1"
     MOCK_LEGACY_NATS_PORT=""
     MOCK_CONTAINER_LOGS=""
     MOCK_TENANT_HOST="db.test.internal"
@@ -778,8 +962,11 @@ run_verify() {
             HOME="${MOCK_HOME:-$MOCK_HOME_DEFAULT}" \
             DOCKER_LOG="$DOCKER_LOG" \
             MYSQL_LOG="$MYSQL_LOG" \
+            NSENTER_LOG="$NSENTER_LOG" \
             COMPOSE_JSON_FILE="$COMPOSE_JSON_FILE" \
             RUNNING_ENV_FILE="$RUNNING_ENV_FILE" \
+            DEPLOYED_APP_ENV_FILE="$DEPLOYED_APP_ENV_FILE" \
+            MOCK_NATS_PORT="$MOCK_NATS_PORT" \
             DAEMON_REPORT_FILE="$DAEMON_REPORT_FILE" \
             COMPOSE_VALIDATE_FAIL="${COMPOSE_VALIDATE_FAIL:-0}" \
             INSPECT_FAIL="${INSPECT_FAIL:-0}" \
@@ -795,7 +982,22 @@ run_verify() {
             CURL_HEALTH_CURL_CODE="${CURL_HEALTH_CURL_CODE:-0}" \
             CURL_JSZ_FAIL="${CURL_JSZ_FAIL:-0}" \
             CURL_JSZ_MODE="${CURL_JSZ_MODE:-healthy}" \
+            MOCK_DOCKER_UNREACHABLE="${MOCK_DOCKER_UNREACHABLE:-0}" \
             MOCK_DOCKER_PS="${MOCK_DOCKER_PS:-}" \
+            MOCK_DEPLOYED_NATS_CONTAINER="${MOCK_DEPLOYED_NATS_CONTAINER:-}" \
+            MOCK_NATS_PORTS_JSON="${MOCK_NATS_PORTS_JSON:-}" \
+            MOCK_NATS_NETMODE="${MOCK_NATS_NETMODE:-bridge}" \
+            MOCK_NATS_SERVER_ENV_FILE="${MOCK_NATS_SERVER_ENV_FILE:-}" \
+            MOCK_DEPLOYED_APP_CID="${MOCK_DEPLOYED_APP_CID:-}" \
+            MOCK_DEPLOYED_APP_NAME="${MOCK_DEPLOYED_APP_NAME:-acme-backend.web.1}" \
+            MOCK_DEPLOYED_APP_PID="${MOCK_DEPLOYED_APP_PID:-4242}" \
+            MOCK_DEPLOYED_APP_EXTRA_HOSTS="${MOCK_DEPLOYED_APP_EXTRA_HOSTS:-[\"host.docker.internal:host-gateway\"]}" \
+            MOCK_DEPLOYED_APP_ETC_HOSTS="${MOCK_DEPLOYED_APP_ETC_HOSTS:-127.0.0.1 localhost\n172.17.0.1 host.docker.internal}" \
+            MOCK_DEPLOYED_APP_ETC_HOSTS_FAIL="${MOCK_DEPLOYED_APP_ETC_HOSTS_FAIL:-0}" \
+            MOCK_DEPLOYED_APP_GATEWAY="${MOCK_DEPLOYED_APP_GATEWAY:-172.17.0.1}" \
+            MOCK_EXEC_NC_MODE="${MOCK_EXEC_NC_MODE:-bridge}" \
+            MOCK_NSENTER_MODE="${MOCK_NSENTER_MODE:-denied}" \
+            MOCK_NSENTER_REMAP_IP="${MOCK_NSENTER_REMAP_IP:-172.17.0.1}" \
             MOCK_LEGACY_NATS_PORT="${MOCK_LEGACY_NATS_PORT:-}" \
             MOCK_CONTAINER_LOGS="${MOCK_CONTAINER_LOGS:-}" \
             MOCK_TENANT_HOST="${MOCK_TENANT_HOST:-db.test.internal}" \
@@ -1750,8 +1952,9 @@ contains "$OUTPUT" 'direct NATS connection, active-branch consumer readiness, an
 assert_no_secret_fixtures
 pass "full mode verifies direct NATS connection, auth, PING/PONG, and JetStream stream=ZATCA"
 
-# 24. --nats-only verifies NATS + JetStream + --tenant-db live responder with zero Docker/MySQL calls
+# 24a. --nats-only falls back cleanly to host-only when Docker is unreachable (zero MySQL calls)
 reset_mocks
+MOCK_DOCKER_UNREACHABLE=1
 set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{"tenant_dev_acme":"valid_reject"}}'
 cat > "$TEST_ROOT/nats-only.env" <<NATSONLY
 ZATCA_DAEMON_ENABLED=1
@@ -1762,9 +1965,10 @@ NATS_PASSWORD=NATS_PASSWORD_FIXTURE
 NATSONLY
 chmod 600 "$TEST_ROOT/nats-only.env"
 run_verify "--config=$TEST_ROOT/nats-only.env" --nats-only --tenant-db tenant_dev_acme
-[ "$RUN_STATUS" -eq 0 ] || { cat "$OUTPUT" >&2; fail "--nats-only with live responder failed (status=$RUN_STATUS)"; }
-[ ! -s "$DOCKER_LOG" ] || { cat "$DOCKER_LOG" >&2; fail "--nats-only invoked Docker unexpectedly"; }
+[ "$RUN_STATUS" -eq 0 ] || { cat "$OUTPUT" >&2; fail "--nats-only host-only fallback failed (status=$RUN_STATUS)"; }
 [ ! -s "$MYSQL_LOG" ] || { cat "$MYSQL_LOG" >&2; fail "--nats-only invoked mysql unexpectedly"; }
+contains "$OUTPUT" 'INFO | host.docker | Docker daemon is not reachable (continuing with host-only direct NATS verification)' \
+    "--nats-only did not report Docker-unreachable host-only fallback"
 contains "$OUTPUT" 'INFO | nats.target | mode=direct_nats_tcp class=host_gateway scheme=nats host=127.0.0.1' \
     "--nats-only did not map host.docker.internal to 127.0.0.1"
 contains "$OUTPUT" 'PASS | nats.connection |' "--nats-only did not verify direct NATS connection"
@@ -1773,9 +1977,40 @@ contains "$OUTPUT" 'PASS | nats.jetstream | direct NATS JetStream query confirme
 contains "$OUTPUT" 'PASS | nats.onboard.tenant_dev_acme | live ZATCA onboarding responder active on control.zatca.onboard.tenant_dev_acme.*' \
     "--nats-only did not verify --tenant-db onboarding responder"
 contains "$OUTPUT" 'OVERALL PASS | selected configuration and direct NATS connection verified without Docker or MySQL' \
-    "--nats-only OVERALL PASS wording mismatch"
+    "--nats-only host-only OVERALL PASS wording mismatch"
 assert_no_secret_fixtures
-pass "--nats-only verifies direct NATS + JetStream + --tenant-db responder with zero Docker/MySQL calls"
+pass "--nats-only falls back cleanly to host-only direct NATS + JetStream + --tenant-db when Docker is unavailable"
+
+# 24b. --nats-only inspects and live-probes deployed NATS & Dokku *-backend containers (zero MySQL calls)
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{"tenant_dev_acme":"valid_reject"}}'
+MOCK_DOCKER_PS='dokku\nzatca-daemon'
+MOCK_DEPLOYED_NATS_CONTAINER="zatca-daemon"
+MOCK_DEPLOYED_APP_CID="cid-acme-backend"
+MOCK_TENANT_DBNAME="tenant_dev_acme"
+write_deployed_app_env "nats://host.docker.internal:${MOCK_NATS_PORT}" "daemon-user" "NATS_PASSWORD_FIXTURE" "tenant_dev_acme"
+run_verify "--config=$TEST_ROOT/nats-only.env" --nats-only
+[ "$RUN_STATUS" -eq 0 ] || { cat "$OUTPUT" >&2; fail "--nats-only with deployed containers failed (status=$RUN_STATUS)"; }
+[ ! -s "$MYSQL_LOG" ] || { cat "$MYSQL_LOG" >&2; fail "--nats-only invoked mysql unexpectedly"; }
+contains "$OUTPUT" 'PASS | host.docker | Docker CLI and daemon are reachable' \
+    "--nats-only did not detect reachable Docker daemon"
+contains "$OUTPUT" 'PASS | nats.deployed_server.ports | deployed container '\''zatca-daemon'\'' publishes 4222/tcp' \
+    "--nats-only did not verify deployed NATS server port bindings"
+contains "$OUTPUT" 'PASS | nats.deployed_server.env | deployed container '\''zatca-daemon'\'' live NATS_USER and NATS_PASSWORD match selected config' \
+    "--nats-only did not verify deployed NATS server live env"
+contains "$OUTPUT" 'PASS | tenants.wiring.acme-backend |' "--nats-only did not verify Dokku tenant wiring"
+contains "$OUTPUT" 'PASS | tenants.deployed.env.acme-backend | deployed container '\''acme-backend.web.1'\'': live NATS_URL, NATS_USER, NATS_PASSWORD, and host mapping (host.docker.internal->172.17.0.1) align with selected config' \
+    "--nats-only did not verify deployed app container live env & /etc/hosts"
+contains "$OUTPUT" 'PASS | tenants.deployed.nats.acme-backend | deployed container '\''acme-backend.web.1'\'' live NATS connection, auth, and PING/PONG succeeded via container_exec_nc' \
+    "--nats-only did not verify deployed app container live NATS connection via container_exec_nc"
+contains "$OUTPUT" 'PASS | tenants.deployed.jetstream.acme-backend | deployed container '\''acme-backend.web.1'\'' queried JetStream stream=ZATCA via container_exec_nc' \
+    "--nats-only did not verify deployed app container JetStream query"
+contains "$OUTPUT" 'PASS | tenants.onboard.acme-backend | live ZATCA onboarding responder active for DBNAME=tenant_dev_acme via deployed container '\''acme-backend.web.1'\'' (container_exec_nc)' \
+    "--nats-only did not verify onboarding responder from deployed app container"
+contains "$OUTPUT" 'OVERALL PASS | selected configuration, direct NATS connection, and deployed container NATS verification passed (deployed_apps=1)' \
+    "--nats-only deployed-container OVERALL PASS wording mismatch"
+assert_no_secret_fixtures
+pass "--nats-only verifies deployed NATS container and live deployed Dokku *-backend container via container_exec_nc"
 
 # 25. Direct NATS auth failure + shadowed earlier duplicate NATS_PASSWORD proof + secret redaction
 reset_mocks
@@ -1935,5 +2170,151 @@ contains "$OUTPUT" 'PASS | daemon.health |' "monitor health should still have be
 not_contains "$OUTPUT" 'OVERALL PASS' "broken direct NATS auth must not produce OVERALL PASS"
 assert_no_secret_fixtures
 pass "full mode catches broken client-facing NATS credentials even when /healthz passes"
+
+# 31. Deployed NATS server container loopback-only bind (127.0.0.1) fails even when host Stage 5A passes
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{}}'
+MOCK_DOCKER_PS="zatca-daemon"
+MOCK_DEPLOYED_NATS_CONTAINER="zatca-daemon"
+MOCK_NATS_PORTS_JSON="{\"4222/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"${MOCK_NATS_PORT}\"}]}"
+run_verify "--config=$TEST_ROOT/nats-only.env" --nats-only
+[ "$RUN_STATUS" -eq 1 ] || { cat "$OUTPUT" >&2; fail "loopback-only deployed NATS container bind did not fail (status=$RUN_STATUS)"; }
+contains "$OUTPUT" 'PASS | nats.connection |' "host-side Stage 5A should have passed"
+contains "$OUTPUT" 'FAIL | nats.deployed_server.ports | deployed container '\''zatca-daemon'\'' binds NATS port' \
+    "loopback-only NATS port binding was not flagged"
+not_contains "$OUTPUT" 'OVERALL PASS' "loopback-only NATS bind must not pass overall"
+assert_no_secret_fixtures
+pass "deployed NATS server container bound to 127.0.0.1-only is caught even when host NATS check passes"
+
+# 32. Stale deployed NATS server container live NATS_PASSWORD is detected and proved against live server without leaking secrets
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"STALE_DAEMON_LIVE_PASS_FIXTURE","js_mode":"ok","echo_secret_in_err":true,"onboard_responders":{}}'
+python3 - "$MOCK_NATS_SERVER_ENV_FILE_PATH" <<'PY'
+import json, sys
+json.dump(["NATS_USER=daemon-user", "NATS_PASSWORD=STALE_DAEMON_LIVE_PASS_FIXTURE"], open(sys.argv[1], "w", encoding="utf-8"))
+PY
+MOCK_DOCKER_PS="zatca-daemon"
+MOCK_DEPLOYED_NATS_CONTAINER="zatca-daemon"
+MOCK_NATS_SERVER_ENV_FILE="$MOCK_NATS_SERVER_ENV_FILE_PATH"
+run_verify "--config=$TEST_ROOT/nats-only.env" --nats-only
+[ "$RUN_STATUS" -eq 1 ] || { cat "$OUTPUT" >&2; fail "stale deployed NATS server credentials did not fail (status=$RUN_STATUS)"; }
+contains "$OUTPUT" 'FAIL | nats.connection | direct NATS connection failed (auth_failed:' \
+    "host Stage 5A did not report auth_failed"
+contains "$OUTPUT" 'FAIL | nats.deployed_server.env | deployed container '\''zatca-daemon'\'' live NATS credentials differ' \
+    "deployed NATS server live credential drift was not flagged"
+contains "$OUTPUT" 'WARN | nats.deployed_server.stale_creds | PROVED: live NATS server accepted the STALE NATS_USER/NATS_PASSWORD from running container '\''zatca-daemon'\''' \
+    "stale deployed server credentials were not proved against live server"
+not_contains "$OUTPUT" 'STALE_DAEMON_LIVE_PASS_FIXTURE' "stale deployed daemon NATS password leaked"
+assert_no_secret_fixtures
+pass "stale deployed NATS server container live credentials are detected, proved live, and never leaked"
+
+# 33. Stale deployed *-backend container NATS_PASSWORD while dokku config matches config.env -> FAIL env + FAIL live auth, zero leak
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","echo_secret_in_err":true,"onboard_responders":{}}'
+MOCK_DOCKER_PS='dokku\nzatca-daemon'
+MOCK_DEPLOYED_NATS_CONTAINER="zatca-daemon"
+MOCK_DEPLOYED_APP_CID="cid-acme-backend"
+MOCK_TENANT_DBNAME="tenant_dev_acme"
+write_deployed_app_env "nats://host.docker.internal:${MOCK_NATS_PORT}" "daemon-user" "STALE_APP_CONTAINER_PASS_FIXTURE" "tenant_dev_acme"
+run_verify "--config=$TEST_ROOT/nats-only.env" --nats-only
+[ "$RUN_STATUS" -eq 1 ] || { cat "$OUTPUT" >&2; fail "stale deployed backend container password did not fail (status=$RUN_STATUS)"; }
+contains "$OUTPUT" 'PASS | tenants.wiring.acme-backend |' "Dokku config should still show aligned"
+contains "$OUTPUT" 'FAIL | tenants.deployed.env.acme-backend | deployed container '\''acme-backend.web.1'\'': live container NATS_PASSWORD differs from selected config' \
+    "stale live backend container NATS_PASSWORD was not flagged"
+contains "$OUTPUT" 'FAIL | tenants.deployed.nats.acme-backend | deployed container '\''acme-backend.web.1'\'' live NATS connection failed via container_exec_nc (auth_failed:' \
+    "stale live backend container credentials did not fail live auth probe"
+not_contains "$OUTPUT" 'STALE_APP_CONTAINER_PASS_FIXTURE' "stale deployed app container password leaked"
+not_contains "$OUTPUT" 'OVERALL PASS' "stale deployed app container must not pass overall"
+assert_no_secret_fixtures
+pass "stale deployed backend container NATS_PASSWORD is caught even when Dokku config is up to date, without leaking secrets"
+
+# 34. Running deployed backend container missing host.docker.internal in /etc/hosts -> FAIL env + FAIL live NATS
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{}}'
+MOCK_DOCKER_PS='dokku\nzatca-daemon'
+MOCK_DEPLOYED_NATS_CONTAINER="zatca-daemon"
+MOCK_DEPLOYED_APP_CID="cid-acme-backend"
+MOCK_DEPLOYED_APP_ETC_HOSTS='127.0.0.1 localhost'
+write_deployed_app_env "nats://host.docker.internal:${MOCK_NATS_PORT}" "daemon-user" "NATS_PASSWORD_FIXTURE" "tenant_dev_acme"
+run_verify "--config=$TEST_ROOT/nats-only.env" --nats-only
+[ "$RUN_STATUS" -eq 1 ] || { cat "$OUTPUT" >&2; fail "missing host.docker.internal in container /etc/hosts did not fail"; }
+contains "$OUTPUT" 'FAIL | tenants.deployed.env.acme-backend |' "missing /etc/hosts entry was not flagged in deployed env check"
+contains "$OUTPUT" 'running container /etc/hosts is missing host.docker.internal mapping' "missing /etc/hosts detail missing"
+contains "$OUTPUT" 'FAIL | tenants.deployed.nats.acme-backend | deployed container '\''acme-backend.web.1'\'' cannot resolve NATS host '\''host.docker.internal'\''' \
+    "missing /etc/hosts did not fail deployed container NATS probe"
+assert_no_secret_fixtures
+pass "running deployed backend container missing host.docker.internal in /etc/hosts fails live verification"
+
+# 35. Container firewall/refuse while host Stage 5A passes -> FAIL + targeted ufw/iptables/bind hint
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{}}'
+MOCK_DOCKER_PS='dokku\nzatca-daemon'
+MOCK_DEPLOYED_NATS_CONTAINER="zatca-daemon"
+MOCK_DEPLOYED_APP_CID="cid-acme-backend"
+MOCK_EXEC_NC_MODE="refused"
+write_deployed_app_env "nats://host.docker.internal:${MOCK_NATS_PORT}" "daemon-user" "NATS_PASSWORD_FIXTURE" "tenant_dev_acme"
+run_verify "--config=$TEST_ROOT/nats-only.env" --nats-only
+[ "$RUN_STATUS" -eq 1 ] || { cat "$OUTPUT" >&2; fail "container-to-NATS connection refused did not fail"; }
+contains "$OUTPUT" 'PASS | nats.connection |' "host Stage 5A should have passed"
+contains "$OUTPUT" 'FAIL | tenants.deployed.nats.acme-backend | deployed container '\''acme-backend.web.1'\'' live NATS connection failed via container_exec_nc (connection_refused:' \
+    "container connection_refused was not reported"
+contains "$OUTPUT" 'HINT | tenants.deployed.nats.acme-backend | Host-to-NATS succeeded in Stage 5 while deployed container '\''acme-backend.web.1'\'' failed (connection_refused). Check NATS listen bind (not 127.0.0.1-only) and host firewall (ufw/iptables)' \
+    "firewall/bind-address diagnostic hint missing"
+assert_no_secret_fixtures
+pass "container connection_refused while host Stage 5A succeeds emits targeted firewall and bind-address hint"
+
+# 36. Transport tiers (Tier 1 container_netns, Tier 3 host_with_deployed_env) and out-of-scope TENANT_DB_PREFIX skip
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{"tenant_dev_acme":"valid_reject"}}'
+MOCK_DOCKER_PS='dokku\nzatca-daemon'
+MOCK_DEPLOYED_NATS_CONTAINER="zatca-daemon"
+MOCK_DEPLOYED_APP_CID="cid-acme-backend"
+MOCK_NSENTER_MODE="ok"
+MOCK_TENANT_DBNAME="tenant_dev_acme"
+write_deployed_app_env "nats://host.docker.internal:${MOCK_NATS_PORT}" "daemon-user" "NATS_PASSWORD_FIXTURE" "tenant_dev_acme"
+run_verify "--config=$TEST_ROOT/nats-only.env" --nats-only
+[ "$RUN_STATUS" -eq 0 ] || { cat "$OUTPUT" >&2; fail "Tier 1 container_netns verification failed (status=$RUN_STATUS)"; }
+contains "$NSENTER_LOG" '-t 4242 -n' "nsenter was not invoked with container PID"
+contains "$OUTPUT" 'PASS | tenants.deployed.nats.acme-backend | deployed container '\''acme-backend.web.1'\'' live NATS connection, auth, and PING/PONG succeeded via container_netns' \
+    "Tier 1 container_netns did not succeed"
+
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{"tenant_dev_acme":"valid_reject"}}'
+MOCK_DOCKER_PS='dokku\nzatca-daemon'
+MOCK_DEPLOYED_NATS_CONTAINER="zatca-daemon"
+MOCK_DEPLOYED_APP_CID="cid-acme-backend"
+MOCK_NSENTER_MODE="denied"
+MOCK_EXEC_NC_MODE="missing"
+MOCK_TENANT_DBNAME="tenant_dev_acme"
+write_deployed_app_env "nats://host.docker.internal:${MOCK_NATS_PORT}" "daemon-user" "NATS_PASSWORD_FIXTURE" "tenant_dev_acme"
+run_verify "--config=$TEST_ROOT/nats-only.env" --nats-only
+[ "$RUN_STATUS" -eq 0 ] || { cat "$OUTPUT" >&2; fail "Tier 3 host_with_deployed_env fallback failed (status=$RUN_STATUS)"; }
+contains "$OUTPUT" 'WARN | tenants.deployed.netpath.acme-backend | could not probe from inside container '\''acme-backend.web.1'\'' network namespace' \
+    "Tier 3 fallback did not emit explicit netpath WARN"
+contains "$OUTPUT" 'PASS | tenants.deployed.nats.acme-backend | deployed container '\''acme-backend.web.1'\'' live NATS connection, auth, and PING/PONG succeeded via host_with_deployed_env' \
+    "Tier 3 host_with_deployed_env credential check did not succeed"
+
+reset_mocks
+cat > "$TEST_ROOT/nats-only-scoped.env" <<NATSSCOPED
+ZATCA_DAEMON_ENABLED=1
+TENANT_NAME_PREFIX=dev-
+NATS_URL=nats://host.docker.internal:${MOCK_NATS_PORT}
+ZATCA_NATS_PORT=${MOCK_NATS_PORT}
+NATS_USER=daemon-user
+NATS_PASSWORD=NATS_PASSWORD_FIXTURE
+NATSSCOPED
+chmod 600 "$TEST_ROOT/nats-only-scoped.env"
+MOCK_DOCKER_PS='dokku\nzatca-daemon'
+MOCK_DEPLOYED_NATS_CONTAINER="zatca-daemon"
+MOCK_DEPLOYED_APP_CID="cid-acme-backend"
+MOCK_TENANT_DBNAME="tenant_prod_other"
+write_deployed_app_env "nats://host.docker.internal:${MOCK_NATS_PORT}" "daemon-user" "WRONG_OUT_OF_SCOPE_PASS" "tenant_prod_other"
+run_verify "--config=$TEST_ROOT/nats-only-scoped.env" --nats-only
+[ "$RUN_STATUS" -eq 0 ] || { cat "$OUTPUT" >&2; fail "out-of-scope deployed container was not skipped (status=$RUN_STATUS)"; }
+contains "$OUTPUT" 'INFO | tenants.deployed.acme-backend | skipped deployed container '\''acme-backend.web.1'\'' (DBNAME=tenant_prod_other is outside active TENANT_DB_PREFIX=tenant_dev_)' \
+    "out-of-scope deployed container skip INFO missing"
+not_contains "$OUTPUT" 'WRONG_OUT_OF_SCOPE_PASS' "out-of-scope deployed container secret leaked"
+assert_no_secret_fixtures
+pass "container_netns (Tier 1), host_with_deployed_env (Tier 3), and TENANT_DB_PREFIX out-of-scope skip all work"
 
 printf '\nAll environment-verifier wrapper tests passed.\n'

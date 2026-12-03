@@ -143,8 +143,9 @@ dashboard stopped.
 Run this on the Dokku host after updating the protected `config.env`, with
 access to the Docker daemon (or run `--db-only` / `db verify-zatca` for direct
 host-Bash MySQL verification with zero Docker calls, or `--nats-only` /
-`nats verify` for direct host-to-NATS verification with zero Docker/MySQL
-calls):
+`nats verify` for direct NATS, JetStream, onboarding responder, and deployed
+container NATS verification without MySQL — falling back cleanly to host-only
+when Docker is unavailable):
 
 ```bash
 sudo bash ./scripts/verify-zatca-environment.sh
@@ -155,7 +156,7 @@ sudo bash ./scripts/deployctl.sh --config /secure/path/config.env stack verify -
 # direct host-Bash MySQL verification only (no Docker):
 sudo bash ./scripts/verify-zatca-environment.sh --db-only --verbose
 sudo bash ./scripts/deployctl.sh --config=/secure/path/config.env db verify-zatca --verbose
-# direct host-to-NATS connection, auth, JetStream & optional onboarding responder check (no Docker/MySQL):
+# direct NATS, JetStream, onboarding responder & deployed container NATS check (no MySQL):
 sudo bash ./scripts/verify-zatca-environment.sh --nats-only
 sudo bash ./scripts/deployctl.sh --config=/secure/path/config.env nats verify --tenant-db tenant_dev_acme
 sudo bash ./scripts/deployctl.sh --config=/secure/path/config.env stack verify-nats
@@ -232,6 +233,14 @@ Steps** without requiring manual daemon flags or per-shell path variables:
      `DecodeOnboardRequest` before DB/Fatoora/alert work) to prove a live
      `zatca-daemon` onboarding responder is subscribed rather than returning
      NATS `503 No Responders`.
+   - **Deployed NATS Server Container Inspection** (runs in both full mode and
+     `--nats-only` when Docker is reachable and targeting local NATS): inspects
+     the running deployed `zatca-daemon` (or standalone `nats`) container's
+     live `4222/tcp` host port bindings (catching loopback-only `127.0.0.1`
+     binds that pass on the host but reject Dokku containers over
+     `host.docker.internal`) and live `NATS_USER`/`NATS_PASSWORD` parity
+     against `config.env`, proving stale running-container credentials without
+     leaking secrets when host auth fails.
    - **Live Daemon Monitor Health** (skipped in `--db-only` and `--nats-only`
      modes): runs authenticated `/healthz` and `/jsz` checks via
      `health-zatca-daemon.sh`, prints JetStream counters (`messages`,
@@ -239,15 +248,22 @@ Steps** without requiring manual daemon flags or per-shell path variables:
      allow-listed redacted `/healthz` readiness reasons on HTTP 503, correlates
      `curl error 56` directly to Stage 3 `NATS_MONITOR_HOST` if misconfigured,
      and tails bounded secret-redacted daemon logs on failure.
-6. **Stage 6 — Tenant Backend Wiring (Dokku)**: when the `dokku` container is
-   running (skipped in `--db-only` and `--nats-only` modes), checks every
-   `*-backend` app for `host.docker.internal:host-gateway`, `NATS_URL`,
-   `NATS_USER`, boolean `NATS_PASSWORD` alignment, `HOST` (`<host>:<port>` or
-   bare `<host>`), `DB_HOST`, and `DB_PORT`. When `DBNAME` is configured and
-   within the active `TENANT_DB_PREFIX` scope (and Stage 5 direct NATS
-   succeeded), runs the same side-effect-free `control.zatca.onboard.<DBNAME>.0`
-   responder check per tenant (`WARN` on `503 No Responders`, `FAIL` if an
-   empty probe were ever accepted).
+6. **Stage 6 — Tenant Backend Wiring & Deployed Containers (Dokku)**: when
+   Docker and the `dokku` container are running (runs in both full mode and
+   `--nats-only`; skipped in `--db-only`), checks every `*-backend` app's
+   Dokku config (`host.docker.internal:host-gateway`, `NATS_URL`, `NATS_USER`,
+   boolean `NATS_PASSWORD` alignment, plus `HOST`, `DB_HOST`, and `DB_PORT` in
+   full mode) **and** discovers and inspects each app's actual running deployed
+   container (`Config.Env`, `HostConfig.ExtraHosts`, live `/etc/hosts`). For
+   every running in-scope container (`TENANT_DB_PREFIX`), verifies live
+   container NATS env parity and executes a live NATS connection, JetStream
+   `ZATCA` stream query, and side-effect-free `control.zatca.onboard.<DBNAME>.0`
+   responder probe using the running container's own live credentials and
+   network path (`nsenter -n` into the container's network namespace first,
+   falling back to `docker exec -i ... nc`, or host-side credential probe with
+   an explicit `WARN` if neither is available). When no running container is
+   found for a Dokku app, emits `WARN` and falls back to the host-side
+   onboarding responder check.
 
 By default, the verifier selects only the deployment repository's `config.env`;
 it never falls back to `.env`, shell variables, or another file. Supported

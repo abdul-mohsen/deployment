@@ -24,6 +24,7 @@ COMPOSE_ERR_FILE=""
 DATABASE_DIAGNOSTIC_FILE=""
 HEALTH_DIAGNOSTIC_FILE=""
 LOGS_CAPTURE_FILE=""
+DEPLOYED_ENV_JSON_FILE=""
 
 cleanup_diagnostics() {
     local f
@@ -37,7 +38,8 @@ cleanup_diagnostics() {
         "$COMPOSE_ERR_FILE" \
         "$DATABASE_DIAGNOSTIC_FILE" \
         "$HEALTH_DIAGNOSTIC_FILE" \
-        "$LOGS_CAPTURE_FILE"; do
+        "$LOGS_CAPTURE_FILE" \
+        "$DEPLOYED_ENV_JSON_FILE"; do
         [ -z "$f" ] || rm -f -- "$f"
     done
 }
@@ -64,11 +66,14 @@ Options:
                                   (zero Docker calls; checks credentials, plaintext TCP,
                                   socket fallback, shadowed duplicate lines, grants, and
                                   non-secret mysql.user metadata)
-  --nats-only                     Run direct host-to-NATS verification only
-                                  (zero Docker/MySQL calls; checks TCP/TLS handshake,
+  --nats-only                     Run direct NATS verification (no MySQL, Compose, or
+                                  /healthz calls): checks host-to-NATS TCP/TLS handshake,
                                   NATS_USER/NATS_PASSWORD auth, PING/PONG, read-only
                                   JetStream ZATCA stream query, shadowed duplicate
-                                  NATS_PASSWORD, and optional --tenant-db responder probes)
+                                  NATS_PASSWORD, optional --tenant-db responder probes,
+                                  and—when Docker is reachable—the live deployed NATS
+                                  server container and running Dokku *-backend containers'
+                                  live runtime env, /etc/hosts, and container-to-NATS path
   --tenant-db DB_NAME             Verify a live ZATCA onboarding responder on
                                   control.zatca.onboard.<DB_NAME>.* using a side-effect-free
                                   validation probe (repeatable; also --tenant-db=DB_NAME)
@@ -1453,11 +1458,28 @@ fi
 # =============================================================================
 emit_stage "Stage 2/6: Host Tooling, Directories & Port Conflicts"
 
+DOCKER_DAEMON_REACHABLE=false
+RUNNING_CONTAINER_NAMES=""
 if [ "$DB_ONLY" = true ]; then
     emit_info "host.docker" "skipped Docker check (--db-only mode runs direct host-Bash MySQL probes without Docker)"
 elif [ "$NATS_ONLY" = true ]; then
-    emit_info "host.docker" "skipped Docker check (--nats-only mode runs direct host-to-NATS protocol probes without Docker)"
+    if [ "$HAS_DOCKER" = true ]; then
+        if RUNNING_CONTAINER_NAMES="$(docker ps --format '{{.Names}}' 2>/dev/null)"; then
+            DOCKER_DAEMON_REACHABLE=true
+            emit_pass "host.docker" "Docker CLI and daemon are reachable (will also inspect deployed NATS and *-backend containers)"
+        else
+            RUNNING_CONTAINER_NAMES=""
+            emit_info "host.docker" "Docker daemon is not reachable (continuing with host-only direct NATS verification)"
+        fi
+    else
+        emit_info "host.docker" "Docker CLI is unavailable (continuing with host-only direct NATS verification)"
+    fi
 elif [ "$HAS_DOCKER" = true ]; then
+    if RUNNING_CONTAINER_NAMES="$(docker ps --format '{{.Names}}' 2>/dev/null)"; then
+        DOCKER_DAEMON_REACHABLE=true
+    else
+        RUNNING_CONTAINER_NAMES=""
+    fi
     emit_pass "host.docker" "Docker CLI is available"
 else
     mark_failure "NOT VERIFIED" "docker" "Docker is unavailable"
@@ -1522,11 +1544,6 @@ else
             emit_warn "host.path.sdk_context" "ZATCA_DAEMON_SDK_CONTEXT does not exist ($(safe_display_value "$ZATCA_DAEMON_SDK_CONTEXT"); required for rebuild-zatca-daemon.sh)"
         fi
     fi
-fi
-
-RUNNING_CONTAINER_NAMES=""
-if [ "$DB_ONLY" != true ] && [ "$NATS_ONLY" != true ] && [ "$HAS_DOCKER" = true ]; then
-    RUNNING_CONTAINER_NAMES="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
 fi
 
 LEGACY_NATS_CONTAINER="${NATS_CONTAINER_NAME:-nats}"
@@ -3298,17 +3315,33 @@ run_direct_nats_probe() {
     local check_js="$7"
     local shadowed_file="$8"
     local tenant_dbs_csv="$9"
+    local transport="${NATS_PROBE_TRANSPORT:-direct}"
+    local netns_pid="${NATS_PROBE_NETNS_PID:-}"
+    local exec_cid="${NATS_PROBE_EXEC_CID:-}"
+    local env_json_file="${NATS_PROBE_ENV_JSON_FILE:-}"
+
+    local -a py_cmd=(python3 -)
+    if [ "$transport" = "netns" ] && [[ "$netns_pid" =~ ^[0-9]+$ ]] && [ "$netns_pid" -gt 1 ]; then
+        py_cmd=(nsenter -t "$netns_pid" -n -- python3 -)
+        transport="direct"
+    fi
 
     NATS_PROBE_USER="${NATS_USER:-}" \
     NATS_PROBE_PASS="${NATS_PASSWORD:-}" \
     NATS_PROBE_CA_FILE="${NATS_TLS_CA_FILE:-}" \
-    python3 - "$mode" "$scheme" "$tcp_host" "$port" "$tls_server_name" "$timeout_sec" "$check_js" "$shadowed_file" "$tenant_dbs_csv" "${SECRETS_FILE:-}" <<'PY'
+    NATS_PROBE_ENV_JSON_FILE="$env_json_file" \
+    NATS_PROBE_TRANSPORT="$transport" \
+    NATS_PROBE_EXEC_CID="$exec_cid" \
+    "${py_cmd[@]}" "$mode" "$scheme" "$tcp_host" "$port" "$tls_server_name" "$timeout_sec" "$check_js" "$shadowed_file" "$tenant_dbs_csv" "${SECRETS_FILE:-}" <<'PY'
 import json
+import math
 import os
 import re
 import secrets as py_secrets
+import select
 import socket
 import ssl
+import subprocess
 import sys
 import time
 
@@ -3328,10 +3361,15 @@ import time
 port = int(port_str)
 timeout_sec = float(timeout_str)
 check_js = check_js_str == "1"
-user = os.environ.get("NATS_PROBE_USER", "")
-password = os.environ.get("NATS_PROBE_PASS", "")
-ca_file = os.environ.get("NATS_PROBE_CA_FILE", "").strip()
-tenant_dbs = [d.strip() for d in tenant_dbs_csv.split(",") if d.strip()]
+transport = os.environ.get("NATS_PROBE_TRANSPORT", "direct").strip() or "direct"
+exec_cid = os.environ.get("NATS_PROBE_EXEC_CID", "").strip()
+env_json_file = os.environ.get("NATS_PROBE_ENV_JSON_FILE", "").strip()
+
+host_ca_file = os.environ.get("NATS_PROBE_CA_FILE", "").strip()
+secret_key_re = re.compile(
+    r"(?:PASS|PASSWORD|PASSWD|SECRET|TOKEN|ENCRYPT_KEY|PRIVATE_KEY|API_KEY|AUTH_KEY)",
+    re.IGNORECASE,
+)
 
 secret_vals = []
 if secrets_path and os.path.isfile(secrets_path):
@@ -3340,6 +3378,34 @@ if secrets_path and os.path.isfile(secrets_path):
             secret_vals = [line.rstrip("\n") for line in fh if len(line.rstrip("\n")) >= 4]
     except OSError:
         secret_vals = []
+
+if env_json_file and os.path.isfile(env_json_file):
+    container_env = {}
+    try:
+        items = json.load(open(env_json_file, "r", encoding="utf-8"))
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, str) and "=" in item:
+                    k, v = item.split("=", 1)
+                    container_env[k] = v
+                    if secret_key_re.search(k) and len(v.strip()) >= 4 and v.strip() not in secret_vals:
+                        secret_vals.append(v.strip())
+    except Exception:
+        container_env = {}
+    user = container_env.get("NATS_USER", "")
+    password = container_env.get("NATS_PASSWORD", "")
+    ca_file = container_env.get("NATS_TLS_CA_FILE", "").strip()
+    if ca_file and not os.path.isfile(ca_file) and host_ca_file and os.path.isfile(host_ca_file):
+        ca_file = host_ca_file
+    elif not ca_file and host_ca_file and os.path.isfile(host_ca_file):
+        ca_file = host_ca_file
+else:
+    user = os.environ.get("NATS_PROBE_USER", "")
+    password = os.environ.get("NATS_PROBE_PASS", "")
+    ca_file = host_ca_file
+
+tenant_dbs = [d.strip() for d in tenant_dbs_csv.split(",") if d.strip()]
+
 if len(password) >= 4 and password not in secret_vals:
     secret_vals.append(password)
 secret_vals.sort(key=len, reverse=True)
@@ -3375,14 +3441,19 @@ class NatsError(Exception):
 
 
 class NatsWireClient:
-    def __init__(self, host, port_num, scheme_name, sni_host, timeout_s, ca_path=""):
+    def __init__(self, host, port_num, scheme_name, sni_host, timeout_s, ca_path="", transport_mode="direct", container_id=""):
         self.host = host
         self.port = port_num
         self.scheme = scheme_name
         self.sni_host = sni_host or host
         self.timeout = timeout_s
         self.ca_path = ca_path
+        self.transport_mode = transport_mode
+        self.container_id = container_id
         self.sock = None
+        self.proc = None
+        self._got_any_data = False
+        self._connect_started = 0.0
         self._buf = bytearray()
         self.info = {}
         self.tls_active = False
@@ -3396,11 +3467,86 @@ class NatsWireClient:
             except OSError:
                 pass
             self.sock = None
+        if self.proc is not None:
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if self.proc.poll() is None:
+                try:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=0.5)
+                except Exception:
+                    try:
+                        self.proc.kill()
+                        self.proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+            self.proc = None
 
     def _recv_more(self, deadline):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise NatsError("timeout", f"timed out after {self.timeout:g}s waiting for NATS response")
+            code = "tcp_timeout" if (self.proc is not None and not self._got_any_data) else "timeout"
+            raise NatsError(code, f"timed out after {self.timeout:g}s waiting for NATS response")
+        if self.proc is not None:
+            fd = self.proc.stdout.fileno()
+            try:
+                rlist, _, _ = select.select([fd], [], [], remaining)
+            except (OSError, ValueError) as exc:
+                raise NatsError("tcp_error", f"container exec read select failed: {redact(str(exc))}")
+            if not rlist:
+                code = "tcp_timeout" if not self._got_any_data else "timeout"
+                raise NatsError(code, f"timed out after {self.timeout:g}s waiting for NATS response via container")
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError as exc:
+                raise NatsError("tcp_error", f"container exec read failed: {redact(str(exc))}")
+            if chunk:
+                self._got_any_data = True
+                self._buf.extend(chunk)
+                return
+            try:
+                self.proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                try:
+                    self.proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            rc = self.proc.returncode
+            stderr_text = ""
+            if self.proc.stderr is not None:
+                try:
+                    stderr_text = self.proc.stderr.read().decode("utf-8", errors="replace").strip()
+                except OSError:
+                    stderr_text = ""
+            low = stderr_text.lower()
+            if rc == 127:
+                raise NatsError("exec_nc_unavailable", "nc is not installed in container")
+            if rc == 2 and ("usage" in low or "invalid option" in low or "unrecognized option" in low):
+                raise NatsError("exec_nc_unavailable", f"container nc rejected options: {redact(stderr_text)}")
+            if not self._got_any_data:
+                if "refused" in low:
+                    raise NatsError("connection_refused", f"container TCP connection refused to {redact(self.host)}:{self.port}: {redact(stderr_text)}")
+                if any(tok in low for tok in ("bad address", "not known", "temporary failure in name resolution", "could not resolve", "no address associated", "unknown host")):
+                    raise NatsError("dns_failed", f"container DNS resolution failed for {redact(self.host)}: {redact(stderr_text)}")
+                if "timed out" in low or "timeout" in low:
+                    raise NatsError("tcp_timeout", f"container TCP connect timed out to {redact(self.host)}:{self.port}: {redact(stderr_text)}")
+                if "no route" in low or "unreachable" in low:
+                    raise NatsError("tcp_error", f"container network unreachable to {redact(self.host)}:{self.port}: {redact(stderr_text)}")
+                if not stderr_text and rc not in (None, 0):
+                    elapsed = time.monotonic() - self._connect_started
+                    if elapsed < max(0.5, self.timeout * 0.8):
+                        raise NatsError("connection_refused", f"container TCP connect to {redact(self.host)}:{self.port} failed immediately (nc exit {rc})")
+                    raise NatsError("tcp_timeout", f"container TCP connect timed out to {redact(self.host)}:{self.port} (nc exit {rc})")
+                if stderr_text:
+                    raise NatsError("tcp_error", f"container TCP connect failed to {redact(self.host)}:{self.port} (nc exit {rc}): {redact(stderr_text)}")
+                raise NatsError("connection_closed", f"container nc closed before NATS INFO banner from {redact(self.host)}:{self.port}")
+            raise NatsError("connection_closed", "NATS server closed the connection unexpectedly")
+
         self.sock.settimeout(remaining)
         try:
             chunk = self.sock.recv(4096)
@@ -3412,6 +3558,7 @@ class NatsWireClient:
             raise NatsError("tcp_error", f"socket read failed: {redact(str(exc))}")
         if not chunk:
             raise NatsError("connection_closed", "NATS server closed the connection unexpectedly")
+        self._got_any_data = True
         self._buf.extend(chunk)
 
     def _read_line(self, deadline):
@@ -3438,6 +3585,21 @@ class NatsWireClient:
         return data
 
     def _send(self, payload):
+        if self.proc is not None:
+            fd = self.proc.stdin.fileno()
+            view = memoryview(payload)
+            total = 0
+            try:
+                while total < len(view):
+                    written = os.write(fd, view[total:])
+                    if written <= 0:
+                        raise OSError("short write to container nc")
+                    total += written
+            except BrokenPipeError:
+                raise NatsError("connection_closed", "NATS server closed the connection during write")
+            except OSError as exc:
+                raise NatsError("tcp_error", f"container exec write failed: {redact(str(exc))}")
+            return
         try:
             self.sock.sendall(payload)
         except socket.timeout:
@@ -3521,17 +3683,41 @@ class NatsWireClient:
             raise NatsError("protocol_error", f"unexpected NATS protocol frame ({redact(op)})")
 
     def connect(self, auth_user, auth_pass):
-        deadline = time.monotonic() + self.timeout
-        try:
-            self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
-        except socket.gaierror as exc:
-            raise NatsError("dns_failed", f"DNS resolution failed for {redact(self.host)}: {redact(str(exc))}")
-        except ConnectionRefusedError:
-            raise NatsError("connection_refused", f"TCP connection refused at {redact(self.host)}:{self.port}")
-        except socket.timeout:
-            raise NatsError("tcp_timeout", f"TCP connect timed out after {self.timeout:g}s to {redact(self.host)}:{self.port}")
-        except OSError as exc:
-            raise NatsError("tcp_error", f"TCP connect failed to {redact(self.host)}:{self.port}: {redact(str(exc))}")
+        self._connect_started = time.monotonic()
+        deadline = self._connect_started + self.timeout
+        if self.transport_mode == "exec_nc":
+            if self.scheme == "tls":
+                raise NatsError("exec_nc_unavailable", "exec_nc transport does not support TLS")
+            if not self.container_id:
+                raise NatsError("exec_nc_unavailable", "missing container ID for exec_nc transport")
+            nc_timeout = str(max(1, int(math.ceil(self.timeout))))
+            cmd = [
+                "docker", "exec", "-i", self.container_id,
+                "sh", "-c",
+                'command -v nc >/dev/null 2>&1 || exit 127; exec nc -w "$3" "$1" "$2"',
+                "_", self.host, str(self.port), nc_timeout,
+            ]
+            try:
+                self.proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                )
+            except OSError as exc:
+                raise NatsError("exec_nc_unavailable", f"could not spawn docker exec nc: {redact(str(exc))}")
+        else:
+            try:
+                self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+            except socket.gaierror as exc:
+                raise NatsError("dns_failed", f"DNS resolution failed for {redact(self.host)}: {redact(str(exc))}")
+            except ConnectionRefusedError:
+                raise NatsError("connection_refused", f"TCP connection refused at {redact(self.host)}:{self.port}")
+            except socket.timeout:
+                raise NatsError("tcp_timeout", f"TCP connect timed out after {self.timeout:g}s to {redact(self.host)}:{self.port}")
+            except OSError as exc:
+                raise NatsError("tcp_error", f"TCP connect failed to {redact(self.host)}:{self.port}: {redact(str(exc))}")
 
         raw_banner = self._read_line(deadline).decode("utf-8", errors="replace")
         if not raw_banner.startswith("INFO "):
@@ -3665,7 +3851,7 @@ def probe_onboarding(client, db_name):
     emit("ONBOARD", db_name, "OK", "responder_available", err_msg)
 
 
-client = NatsWireClient(tcp_host, port, scheme, tls_server_name, timeout_sec, ca_file)
+client = NatsWireClient(tcp_host, port, scheme, tls_server_name, timeout_sec, ca_file, transport, exec_cid)
 try:
     client.connect(user, password)
 except NatsError as exc:
@@ -3703,7 +3889,7 @@ try:
     tls_str = "true" if client.tls_active else "false"
     emit("CONN", "OK", ver, str(client.rtt_ms), tls_str, js_adv, auth_req)
 
-    if mode == "full" and check_js:
+    if check_js:
         if client.info.get("jetstream") is False:
             emit("JS", "FAIL", "jetstream_disabled", "server INFO reports jetstream=false")
         else:
@@ -3757,6 +3943,9 @@ PY
 }
 
 NATS_CONNECTION_OK=false
+NATS_LAST_ERR_CODE=""
+DEPLOYED_NATS_VERIFIED=false
+DEPLOYED_APP_NATS_VERIFIED_COUNT=0
 NATS_RESOLVED_SCHEME=""
 NATS_RESOLVED_TCP_HOST=""
 NATS_RESOLVED_PORT=""
@@ -3821,6 +4010,7 @@ else
                         else
                             nats_err_code="$nf2"
                             nats_err_detail="$nf3"
+                            NATS_LAST_ERR_CODE="$nats_err_code"
                             mark_failure "FAIL" "nats.connection" \
                                 "direct NATS connection failed (${nats_err_code}: ${nats_err_detail})"
                             case "$nats_err_code" in
@@ -3932,6 +4122,248 @@ else
                     mark_failure "NOT VERIFIED" "nats.onboard.${ob_db}" \
                         "skipped onboarding responder probe for ${ob_db} because direct NATS connection failed"
                 done
+            fi
+        fi
+    fi
+fi
+
+# -----------------------------------------------------------------------------
+# Stage 5A-2: Deployed NATS Server Container Inspection (Docker, when reachable)
+# -----------------------------------------------------------------------------
+if [ "$DB_ONLY" != true ] && { [ "$NATS_ONLY" = true ] || [ "$DAEMON_ENABLED" = true ]; } &&
+    [ "$HAS_PYTHON" = true ] && [ -n "$NATS_RESOLVED_PORT" ]; then
+    if [ "$NATS_RESOLVED_CLASS" != "host_gateway" ] && [ "$NATS_RESOLVED_CLASS" != "loopback" ]; then
+        emit_info "nats.deployed_server" "remote NATS target ($(safe_display_value "$NATS_RESOLVED_CONFIG_HOST")); skipping local Docker NATS container inspection"
+    elif [ "$DOCKER_DAEMON_REACHABLE" != true ]; then
+        emit_info "nats.deployed_server" "Docker daemon is not reachable; skipping deployed NATS container inspection"
+    else
+        deployed_nats_container="${NATS_CONTAINER_NAME:-nats}"
+        if [ "$DAEMON_ENABLED" = true ]; then
+            deployed_nats_container="${ZATCA_DAEMON_CONTAINER:-zatca-daemon}"
+        fi
+        nats_c_running="$(docker inspect --format '{{.State.Running}}' "$deployed_nats_container" 2>/dev/null || true)"
+        if [ -z "$nats_c_running" ]; then
+            if [ "$NATS_CONNECTION_OK" = true ]; then
+                emit_info "nats.deployed_server" "no local Docker container named '${deployed_nats_container}' found (NATS listener on port ${NATS_RESOLVED_PORT} may be host-native or differently named)"
+            else
+                emit_info "nats.deployed_server" "deployed NATS container '${deployed_nats_container}' was not found on this host"
+            fi
+        elif [ "$nats_c_running" != "true" ]; then
+            mark_failure "FAIL" "nats.deployed_server" \
+                "deployed NATS container '${deployed_nats_container}' exists but is not running (State.Running=${nats_c_running})"
+            if [ "$NATS_ONLY" = true ]; then
+                if [ "$DAEMON_ENABLED" = true ]; then
+                    add_next_step "Start or recreate deployed ZATCA/NATS container '${deployed_nats_container}': bash scripts/setup-zatca-daemon.sh --config ${CONFIG_FILE} --recreate"
+                else
+                    add_next_step "Start deployed NATS container '${deployed_nats_container}'"
+                fi
+            fi
+        else
+            nats_c_ports="$(docker inspect --format '{{json .NetworkSettings.Ports}}' "$deployed_nats_container" 2>/dev/null || true)"
+            nats_c_netmode="$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$deployed_nats_container" 2>/dev/null || true)"
+            nats_c_env="$(docker inspect --format '{{json .Config.Env}}' "$deployed_nats_container" 2>/dev/null || true)"
+            if [ -n "$nats_c_env" ]; then
+                append_running_env_secrets "$nats_c_env"
+            fi
+
+            py_nats_srv_audit=""
+            IFS= read -r -d '' py_nats_srv_audit <<'PY' || true
+import json
+import os
+import sys
+
+cname, expected_port_str, netmode, daemon_enabled_str = sys.argv[1:5]
+daemon_enabled = daemon_enabled_str == "true"
+raw_parts = sys.stdin.read().split("\0", 1)
+ports_raw = raw_parts[0] if len(raw_parts) > 0 else ""
+env_raw = raw_parts[1] if len(raw_parts) > 1 else ""
+
+def emit(*cols):
+    print("\t".join(str(c).replace("\t", " ").replace("\r", "").replace("\n", " ") for c in cols))
+
+# 1. Port binding reachability check
+if netmode.strip() == "host":
+    emit("PORT", "PASS", f"deployed container '{cname}' uses network_mode=host (NATS port {expected_port_str} exposed on host network)")
+else:
+    ports = None
+    try:
+        ports = json.loads(ports_raw) if ports_raw.strip() else None
+    except Exception:
+        ports = None
+    if not isinstance(ports, dict):
+        emit("PORT", "INFO", f"could not inspect published ports for deployed container '{cname}'")
+    else:
+        bindings = ports.get("4222/tcp")
+        if not isinstance(bindings, list) or not bindings:
+            emit(
+                "PORT",
+                "FAIL",
+                f"deployed container '{cname}' does not publish 4222/tcp to the host; Dokku backend containers cannot reach NATS via host.docker.internal:{expected_port_str}",
+                "unpublished",
+            )
+        else:
+            matching = []
+            other = []
+            for entry in bindings:
+                if not isinstance(entry, dict):
+                    continue
+                hip = str(entry.get("HostIp", "")).strip()
+                hport = str(entry.get("HostPort", "")).strip()
+                disp = f"{hip or '0.0.0.0'}:{hport}" if hport else (hip or "unbound")
+                if hport == expected_port_str:
+                    matching.append((hip, disp))
+                else:
+                    other.append(disp)
+            if not matching:
+                binds_str = ", ".join(other) if other else "none"
+                emit(
+                    "PORT",
+                    "FAIL",
+                    f"deployed container '{cname}' publishes 4222/tcp on {binds_str}, not expected host port {expected_port_str}",
+                    "port_mismatch",
+                )
+            else:
+                loopback_ips = {"127.0.0.1", "::1", "localhost"}
+                reachable = [disp for hip, disp in matching if hip.lower() not in loopback_ips]
+                all_disp = ", ".join(disp for _, disp in matching)
+                if not reachable:
+                    emit(
+                        "PORT",
+                        "FAIL",
+                        f"deployed container '{cname}' binds NATS port {expected_port_str} to loopback only ({all_disp}); host checks pass on 127.0.0.1, but Dokku backend containers cannot reach it via host.docker.internal:{expected_port_str}",
+                        "loopback_only",
+                    )
+                else:
+                    emit(
+                        "PORT",
+                        "PASS",
+                        f"deployed container '{cname}' publishes 4222/tcp as {all_disp} (reachable by host and Dokku containers)",
+                    )
+
+# 2. Live container NATS credential parity check
+env_items = None
+try:
+    env_items = json.loads(env_raw) if env_raw.strip() else None
+except Exception:
+    env_items = None
+
+if not isinstance(env_items, list):
+    emit("ENV", "INFO", f"could not inspect live environment of deployed container '{cname}'")
+else:
+    c_env = {}
+    for item in env_items:
+        if isinstance(item, str) and "=" in item:
+            k, v = item.split("=", 1)
+            c_env[k] = v
+    has_nats_env = ("NATS_USER" in c_env) or ("NATS_PASSWORD" in c_env)
+    if daemon_enabled or has_nats_env:
+        exp_user = os.environ.get("NATS_USER", "")
+        exp_pass = os.environ.get("NATS_PASSWORD", "")
+        diffs = []
+        if exp_user and c_env.get("NATS_USER", "") != exp_user:
+            diffs.append("NATS_USER differs from selected config")
+        if exp_pass and c_env.get("NATS_PASSWORD", "") != exp_pass:
+            diffs.append("NATS_PASSWORD differs from selected config (value withheld)")
+        if diffs:
+            emit(
+                "ENV",
+                "FAIL",
+                f"deployed container '{cname}' live NATS credentials differ from selected config ({'; '.join(diffs)})",
+                "creds_drifted",
+            )
+        else:
+            emit(
+                "ENV",
+                "PASS",
+                f"deployed container '{cname}' live NATS_USER and NATS_PASSWORD match selected config",
+            )
+    else:
+        emit(
+            "ENV",
+            "INFO",
+            f"deployed container '{cname}' does not expose NATS_USER/NATS_PASSWORD in container env (standalone config/flags)",
+        )
+PY
+            nats_srv_audit_out="$(
+                printf '%s\0%s' "$nats_c_ports" "$nats_c_env" | \
+                    python3 -c "$py_nats_srv_audit" "$deployed_nats_container" "$NATS_RESOLVED_PORT" "${nats_c_netmode:-}" "$DAEMON_ENABLED" 2>/dev/null || true
+            )"
+            deployed_server_ok=true
+            deployed_server_creds_drifted=false
+            while IFS=$'\t' read -r stag sstatus smsg sreason; do
+                case "$stag" in
+                    PORT)
+                        case "$sstatus" in
+                            PASS) emit_pass "nats.deployed_server.ports" "$smsg" ;;
+                            INFO) emit_info "nats.deployed_server.ports" "$smsg" ;;
+                            FAIL)
+                                deployed_server_ok=false
+                                mark_failure "FAIL" "nats.deployed_server.ports" "$smsg"
+                                case "$sreason" in
+                                    loopback_only)
+                                        add_next_step "Bind NATS port ${NATS_RESOLVED_PORT} on a container-reachable interface (e.g. 0.0.0.0 or Docker bridge IP, restricted by host firewall) and recreate '${deployed_nats_container}'"
+                                        ;;
+                                    unpublished|port_mismatch)
+                                        if [ "$NATS_ONLY" = true ] && [ "$DAEMON_ENABLED" = true ]; then
+                                            add_next_step "Recreate '${deployed_nats_container}' so host port ${NATS_RESOLVED_PORT} publishes 4222/tcp: bash scripts/setup-zatca-daemon.sh --config ${CONFIG_FILE} --recreate"
+                                        elif [ "$DAEMON_ENABLED" != true ]; then
+                                            add_next_step "Publish container port 4222/tcp on host port ${NATS_RESOLVED_PORT} for '${deployed_nats_container}'"
+                                        fi
+                                        ;;
+                                esac
+                                ;;
+                        esac
+                        ;;
+                    ENV)
+                        case "$sstatus" in
+                            PASS) emit_pass "nats.deployed_server.env" "$smsg" ;;
+                            INFO) emit_info "nats.deployed_server.env" "$smsg" ;;
+                            FAIL)
+                                deployed_server_ok=false
+                                [ "$sreason" = "creds_drifted" ] && deployed_server_creds_drifted=true
+                                mark_failure "FAIL" "nats.deployed_server.env" "$smsg"
+                                if [ "$NATS_ONLY" = true ] && [ "$DAEMON_ENABLED" = true ]; then
+                                    add_next_step "Recreate '${deployed_nats_container}' so embedded NATS loads updated credentials from ${CONFIG_FILE}: bash scripts/setup-zatca-daemon.sh --config ${CONFIG_FILE} --recreate"
+                                elif [ "$DAEMON_ENABLED" != true ]; then
+                                    add_next_step "Restart/recreate '${deployed_nats_container}' or align NATS_USER/NATS_PASSWORD in ${CONFIG_FILE}"
+                                fi
+                                ;;
+                        esac
+                        ;;
+                esac
+            done <<< "$nats_srv_audit_out"
+
+            if [ "$deployed_server_ok" = true ]; then
+                DEPLOYED_NATS_VERIFIED=true
+            fi
+
+            # If Stage 5A failed auth_failed AND deployed container has drifted creds, prove live server uses container's stale creds
+            if [ "$NATS_CONNECTION_OK" != true ] && [ "$NATS_LAST_ERR_CODE" = "auth_failed" ] &&
+                [ "$deployed_server_creds_drifted" = true ] && [ -n "$nats_c_env" ]; then
+                if [ -z "$DEPLOYED_ENV_JSON_FILE" ]; then
+                    DEPLOYED_ENV_JSON_FILE="$(mktemp 2>/dev/null || true)"
+                    [ -z "$DEPLOYED_ENV_JSON_FILE" ] || chmod 600 "$DEPLOYED_ENV_JSON_FILE" 2>/dev/null || true
+                fi
+                if [ -n "$DEPLOYED_ENV_JSON_FILE" ]; then
+                    printf '%s' "$nats_c_env" > "$DEPLOYED_ENV_JSON_FILE"
+                    stale_probe_out="$(
+                        NATS_PROBE_ENV_JSON_FILE="$DEPLOYED_ENV_JSON_FILE" \
+                        run_direct_nats_probe \
+                            "deployed_server" \
+                            "$NATS_RESOLVED_SCHEME" \
+                            "$NATS_RESOLVED_TCP_HOST" \
+                            "$NATS_RESOLVED_PORT" \
+                            "$NATS_RESOLVED_CONFIG_HOST" \
+                            "$NATS_PROBE_TIMEOUT" \
+                            "0" \
+                            "" \
+                            "" 2>/dev/null || true
+                    )"
+                    if printf '%s\n' "$stale_probe_out" | grep -q '^CONN	OK	'; then
+                        emit_warn "nats.deployed_server.stale_creds" \
+                            "PROVED: live NATS server accepted the STALE NATS_USER/NATS_PASSWORD from running container '${deployed_nats_container}' while rejecting ${CONFIG_FILE} (values withheld) — recreate the container to apply updated credentials"
+                    fi
+                fi
             fi
         fi
     fi
@@ -4289,19 +4721,19 @@ if [ "$HEALTH_FAILED" = true ] && [ "$CONTAINER_EXISTS" = true ] && [ "$HAS_DOCK
 fi
 
 # =============================================================================
-# Stage 6: Tenant Backend Wiring (Dokku, when running)
+# Stage 6: Tenant Backend Wiring & Deployed Containers (Dokku, when running)
 # =============================================================================
-emit_stage "Stage 6/6: Tenant Backend Wiring (Dokku)"
+emit_stage "Stage 6/6: Tenant Backend Wiring & Deployed Containers (Dokku)"
 
 DOKKU_CONTAINER="${DOKKU_CONTAINER:-dokku}"
 if [ "$DB_ONLY" = true ]; then
     emit_info "tenants.dokku" "skipped Dokku tenant wiring checks (--db-only mode)"
-elif [ "$NATS_ONLY" = true ]; then
-    emit_info "tenants.dokku" "skipped Dokku tenant wiring checks (--nats-only mode)"
 elif [ "$HAS_DOCKER" != true ]; then
-    emit_info "tenants.dokku" "Docker is unavailable; skipping tenant backend wiring checks"
+    emit_info "tenants.dokku" "Docker is unavailable; skipping tenant backend wiring and deployed container checks"
+elif [ "$DOCKER_DAEMON_REACHABLE" != true ]; then
+    emit_info "tenants.dokku" "Docker daemon is not reachable; skipping tenant backend wiring and deployed container checks"
 elif [ -z "$RUNNING_CONTAINER_NAMES" ] || ! printf '%s\n' "$RUNNING_CONTAINER_NAMES" | grep -qxF "$DOKKU_CONTAINER"; then
-    emit_info "tenants.dokku" "Dokku container '${DOKKU_CONTAINER}' is not running; skipping tenant backend wiring checks"
+    emit_info "tenants.dokku" "Dokku container '${DOKKU_CONTAINER}' is not running; skipping tenant backend wiring and deployed container checks"
 else
     backend_apps="$(
         docker exec "$DOKKU_CONTAINER" dokku apps:list 2>/dev/null |
@@ -4310,21 +4742,30 @@ else
     if [ -z "$backend_apps" ]; then
         emit_info "tenants.dokku" "Dokku is running, but no *-backend tenant apps were found"
     else
-        expected_nats_url="${NATS_URL:-nats://host.docker.internal:${ZATCA_NATS_PORT:-4222}}"
+        stage6_default_nats_port="${ZATCA_NATS_PORT:-4222}"
+        if [ "$DAEMON_ENABLED" != true ]; then
+            stage6_default_nats_port="${NATS_PORT:-${ZATCA_NATS_PORT:-4222}}"
+        fi
+        expected_nats_url="${NATS_URL:-nats://host.docker.internal:${stage6_default_nats_port}}"
         expected_app_mysql_host="${MYSQL_HOST:-host.docker.internal}"
         case "${expected_app_mysql_host,,}" in
             ""|localhost|127.0.0.1|::1|"[::1]") expected_app_mysql_host="host.docker.internal" ;;
         esac
         expected_mysql_port="${MYSQL_PORT:-3306}"
         is_valid_port "$expected_mysql_port" || expected_mysql_port="3306"
+        HAS_NSENTER=false
+        command -v nsenter >/dev/null 2>&1 && HAS_NSENTER=true
+
         py_stage6_audit=""
+        py_stage6_deployed_audit=""
         if [ "$HAS_PYTHON" = true ]; then
             IFS= read -r -d '' py_stage6_audit <<'PY' || true
 import os
 import re
 import sys
 
-app_name, exp_db_host, exp_db_port, secrets_path = sys.argv[1:5]
+app_name, exp_db_host, exp_db_port, secrets_path, nats_only_str = sys.argv[1:6]
+nats_only = nats_only_str == "true"
 stdin_parts = sys.stdin.read().split("\0", 2)
 exp_url = stdin_parts[0] if len(stdin_parts) > 0 else ""
 cfg_text = stdin_parts[1] if len(stdin_parts) > 1 else ""
@@ -4372,18 +4813,19 @@ if exp_pass:
     if cfg.get("NATS_PASSWORD", "") != exp_pass:
         issues.append("NATS_PASSWORD does not match selected config (value withheld)")
 
-exp_host_port = f"{exp_db_host}:{exp_db_port}"
-app_host = cfg.get("HOST", "")
-if app_host and exp_db_host and app_host not in (exp_host_port, exp_db_host):
-    issues.append(f"HOST={safe_disp(app_host)} differs from expected {safe_disp(exp_host_port)}")
+if not nats_only:
+    exp_host_port = f"{exp_db_host}:{exp_db_port}"
+    app_host = cfg.get("HOST", "")
+    if app_host and exp_db_host and app_host not in (exp_host_port, exp_db_host):
+        issues.append(f"HOST={safe_disp(app_host)} differs from expected {safe_disp(exp_host_port)}")
 
-app_db_host = cfg.get("DB_HOST", "")
-if app_db_host and exp_db_host and app_db_host != exp_db_host:
-    issues.append(f"DB_HOST={safe_disp(app_db_host)} differs from expected {safe_disp(exp_db_host)}")
+    app_db_host = cfg.get("DB_HOST", "")
+    if app_db_host and exp_db_host and app_db_host != exp_db_host:
+        issues.append(f"DB_HOST={safe_disp(app_db_host)} differs from expected {safe_disp(exp_db_host)}")
 
-app_db_port = cfg.get("DB_PORT", "")
-if app_db_port and exp_db_port and app_db_port != exp_db_port:
-    issues.append(f"DB_PORT={safe_disp(app_db_port)} differs from expected {safe_disp(exp_db_port)}")
+    app_db_port = cfg.get("DB_PORT", "")
+    if app_db_port and exp_db_port and app_db_port != exp_db_port:
+        issues.append(f"DB_PORT={safe_disp(app_db_port)} differs from expected {safe_disp(exp_db_port)}")
 
 app_db_name = cfg.get("DBNAME", "").strip()
 if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", app_db_name):
@@ -4392,7 +4834,170 @@ if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", app_db_name):
 if issues:
     print("WARN\t" + "; ".join(issues) + "\t" + app_db_name)
 else:
-    print("PASS\thost-gateway, NATS_URL, NATS_USER, NATS_PASSWORD, and DB host/port align with selected config\t" + app_db_name)
+    if nats_only:
+        print("PASS\thost-gateway, NATS_URL, NATS_USER, and NATS_PASSWORD align with selected config\t" + app_db_name)
+    else:
+        print("PASS\thost-gateway, NATS_URL, NATS_USER, NATS_PASSWORD, and DB host/port align with selected config\t" + app_db_name)
+PY
+
+            IFS= read -r -d '' py_stage6_deployed_audit <<'PY' || true
+import json
+import os
+import re
+import sys
+
+app_name, cname, fallback_db, effective_prefix, secrets_path, fallback_gw = sys.argv[1:7]
+stdin_parts = sys.stdin.read().split("\0", 3)
+exp_url = stdin_parts[0] if len(stdin_parts) > 0 else ""
+env_raw = stdin_parts[1] if len(stdin_parts) > 1 else ""
+extra_hosts_raw = stdin_parts[2] if len(stdin_parts) > 2 else ""
+etc_hosts_text = stdin_parts[3] if len(stdin_parts) > 3 else ""
+
+secrets = []
+if secrets_path and os.path.isfile(secrets_path):
+    try:
+        with open(secrets_path, "r", encoding="utf-8", errors="replace") as fh:
+            secrets = [line.rstrip("\n") for line in fh if len(line.rstrip("\n")) >= 4]
+    except OSError:
+        secrets = []
+
+def safe_disp(v):
+    if not v:
+        return "(empty)"
+    if "@" in v or any(ord(c) < 32 or ord(c) == 127 for c in v):
+        return "[REDACTED]"
+    for s in secrets:
+        if s in v:
+            return "[REDACTED]"
+    return v[:128]
+
+def clean_sep(v):
+    return str(v).replace("\x1f", " ").replace("\t", " ").replace("\r", "").replace("\n", " ")
+
+c_env = {}
+try:
+    items = json.loads(env_raw) if env_raw.strip() else []
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, str) and "=" in item:
+                k, v = item.split("=", 1)
+                c_env[k] = v
+except Exception:
+    pass
+
+live_db_name = c_env.get("DBNAME", "").strip()
+if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", live_db_name):
+    live_db_name = fallback_db
+
+if effective_prefix and live_db_name and not live_db_name.startswith(effective_prefix):
+    print(f"OUT_OF_SCOPE\x1f{clean_sep(live_db_name)}")
+    raise SystemExit(0)
+
+extra_hosts = []
+try:
+    eh = json.loads(extra_hosts_raw) if extra_hosts_raw.strip() else []
+    if isinstance(eh, list):
+        extra_hosts = [str(x) for x in eh if isinstance(x, str)]
+except Exception:
+    pass
+
+etc_hosts_readable = bool(etc_hosts_text.strip())
+etc_hosts_map = {}
+if etc_hosts_readable:
+    for line in etc_hosts_text.splitlines():
+        body = line.split("#", 1)[0].strip()
+        if not body:
+            continue
+        toks = body.split()
+        if len(toks) >= 2:
+            ip = toks[0]
+            for name in toks[1:]:
+                etc_hosts_map.setdefault(name.lower(), ip)
+
+live_url = c_env.get("NATS_URL", "").strip()
+live_scheme = ""
+live_host = ""
+live_port = ""
+url_valid = False
+
+if live_url:
+    if live_url.startswith("nats://") or live_url.startswith("tls://"):
+        live_scheme = live_url.split("://", 1)[0]
+        hostport = live_url.split("://", 1)[1].split("/", 1)[0]
+        if "@" not in hostport and "," not in hostport and not re.search(r"\s", hostport):
+            if hostport.startswith("[") and "]" in hostport:
+                live_host = hostport[1:hostport.index("]")]
+                rest = hostport[hostport.index("]") + 1:]
+                live_port = rest[1:] if rest.startswith(":") else "4222"
+            elif ":" in hostport:
+                live_host, live_port = hostport.rsplit(":", 1)
+            else:
+                live_host, live_port = hostport, "4222"
+            if live_host and re.fullmatch(r"[0-9]{1,5}", live_port) and 1 <= int(live_port) <= 65535:
+                url_valid = True
+
+issues = []
+if not live_url:
+    issues.append("live container NATS_URL is unset")
+elif not url_valid:
+    issues.append(f"live container NATS_URL is invalid ({safe_disp(live_url)})")
+elif exp_url and live_url != exp_url:
+    issues.append(f"live container NATS_URL={safe_disp(live_url)} differs from expected {safe_disp(exp_url)}")
+
+exp_user = os.environ.get("NATS_USER", "")
+exp_pass = os.environ.get("NATS_PASSWORD", "")
+if exp_user and c_env.get("NATS_USER", "") != exp_user:
+    issues.append("live container NATS_USER differs from selected config")
+if exp_pass and c_env.get("NATS_PASSWORD", "") != exp_pass:
+    issues.append("live container NATS_PASSWORD differs from selected config (value withheld)")
+
+host_mapping_missing = "0"
+resolved_ip = ""
+host_mapping_desc = "direct"
+
+if url_valid and live_host.lower() == "host.docker.internal":
+    if etc_hosts_readable:
+        if "host.docker.internal" in etc_hosts_map:
+            resolved_ip = etc_hosts_map["host.docker.internal"]
+            host_mapping_desc = f"host.docker.internal->{resolved_ip}"
+        else:
+            host_mapping_missing = "1"
+            issues.append("running container /etc/hosts is missing host.docker.internal mapping")
+    else:
+        eh_match = [e for e in extra_hosts if e.lower().startswith("host.docker.internal:")]
+        if eh_match:
+            val = eh_match[0].split(":", 1)[1].strip()
+            if val and val != "host-gateway":
+                resolved_ip = val
+                host_mapping_desc = f"ExtraHosts->{resolved_ip}"
+            elif fallback_gw:
+                resolved_ip = fallback_gw
+                host_mapping_desc = f"host-gateway->{resolved_ip}"
+            else:
+                host_mapping_desc = "ExtraHosts=host-gateway"
+        else:
+            host_mapping_missing = "1"
+            issues.append("running container HostConfig.ExtraHosts is missing host.docker.internal")
+elif url_valid and live_host.lower() in etc_hosts_map:
+    resolved_ip = etc_hosts_map[live_host.lower()]
+    host_mapping_desc = f"{live_host}->{resolved_ip}"
+
+status = "FAIL" if issues else "PASS"
+msg = "; ".join(issues) if issues else (
+    f"live NATS_URL, NATS_USER, NATS_PASSWORD, and host mapping ({host_mapping_desc}) align with selected config"
+)
+print("\x1f".join(clean_sep(x) for x in (
+    "AUDIT",
+    status,
+    msg,
+    live_db_name,
+    "1" if url_valid else "0",
+    live_scheme,
+    live_host,
+    live_port,
+    resolved_ip,
+    host_mapping_missing,
+)))
 PY
         fi
         while IFS= read -r app_name; do
@@ -4402,8 +5007,9 @@ PY
             if [ "$HAS_PYTHON" = true ]; then
                 tenant_audit="$(
                     printf '%s\0%s\0%s' "$expected_nats_url" "$app_cfg" "$app_opts" | \
-                        python3 -c "$py_stage6_audit" "$app_name" "$expected_app_mysql_host" "$expected_mysql_port" "$SECRETS_FILE" 2>/dev/null || true
+                        python3 -c "$py_stage6_audit" "$app_name" "$expected_app_mysql_host" "$expected_mysql_port" "$SECRETS_FILE" "$NATS_ONLY" 2>/dev/null || true
                 )"
+                app_db_name=""
                 if [ -n "$tenant_audit" ]; then
                     IFS=$'\t' read -r tstatus tmsg app_db_name <<< "$tenant_audit"
                     if [ "$tstatus" = "PASS" ]; then
@@ -4413,64 +5019,308 @@ PY
                         tenant_short="${app_name%-backend}"
                         add_next_step "Sync tenant '${tenant_short}' NATS/host-gateway wiring: bash scripts/deployctl.sh --config ${CONFIG_FILE} tenant update ${tenant_short} --restart"
                     fi
+                fi
 
-                    if [ -n "${app_db_name:-}" ] && [ "$NATS_CONNECTION_OK" = true ]; then
-                        already_probed=false
-                        if [ "${#ARG_TENANT_DBS[@]}" -gt 0 ]; then
-                            for explicit_db in "${ARG_TENANT_DBS[@]}"; do
-                                if [ "$explicit_db" = "$app_db_name" ]; then
-                                    already_probed=true
-                                    break
-                                fi
-                            done
+                # Discover actual running deployed container for this Dokku app
+                app_cid="$(docker ps -q --filter "label=com.dokku.app-name=${app_name}" --filter "label=com.dokku.process-type=web" 2>/dev/null | head -n 1 || true)"
+                if [ -z "$app_cid" ]; then
+                    app_cid="$(docker ps -q --filter "label=com.dokku.app-name=${app_name}" 2>/dev/null | head -n 1 || true)"
+                fi
+                if [ -z "$app_cid" ]; then
+                    app_cid="$(docker ps --filter "name=^${app_name}\\.web\\." --format '{{.ID}}' 2>/dev/null | head -n 1 || true)"
+                fi
+
+                if [ -z "$app_cid" ]; then
+                    if [ -n "$EFFECTIVE_TENANT_DB_PREFIX" ] && [ -n "${app_db_name:-}" ] && [[ "$app_db_name" != "${EFFECTIVE_TENANT_DB_PREFIX}"* ]]; then
+                        emit_info "tenants.onboard.${app_name}" "skipped onboarding responder probe for DBNAME=${app_db_name} (outside active TENANT_DB_PREFIX=${EFFECTIVE_TENANT_DB_PREFIX})"
+                    else
+                        emit_warn "tenants.deployed.${app_name}" "no running container found for Dokku app '${app_name}'; cannot verify live deployed container env or container-to-NATS path"
+                        if [ -n "${app_db_name:-}" ] && [ "$NATS_CONNECTION_OK" = true ]; then
+                            already_probed=false
+                            if [ "${#ARG_TENANT_DBS[@]}" -gt 0 ]; then
+                                for explicit_db in "${ARG_TENANT_DBS[@]}"; do
+                                    if [ "$explicit_db" = "$app_db_name" ]; then
+                                        already_probed=true
+                                        break
+                                    fi
+                                done
+                            fi
+                            if [ "$already_probed" = true ]; then
+                                emit_info "tenants.onboard.${app_name}" "DBNAME=${app_db_name} onboarding responder already checked in Stage 5 (--tenant-db)"
+                            else
+                                tenant_ob_out="$(
+                                    run_direct_nats_probe \
+                                        "onboard" \
+                                        "$NATS_RESOLVED_SCHEME" \
+                                        "$NATS_RESOLVED_TCP_HOST" \
+                                        "$NATS_RESOLVED_PORT" \
+                                        "$NATS_RESOLVED_CONFIG_HOST" \
+                                        "$NATS_PROBE_TIMEOUT" \
+                                        "0" \
+                                        "" \
+                                        "$app_db_name" 2>/dev/null || true
+                                )"
+                                while IFS=$'\t' read -r ob_tag ob_db ob_st ob_code ob_detail; do
+                                    if [ "$ob_tag" = "CONN" ] && [ "$ob_db" = "FAIL" ]; then
+                                        emit_warn "tenants.onboard.${app_name}" \
+                                            "onboarding responder probe for DBNAME=${app_db_name} could not reconnect to NATS (${ob_st}: ${ob_code})"
+                                        continue
+                                    fi
+                                    [ "$ob_tag" = "ONBOARD" ] || continue
+                                    case "$ob_st" in
+                                        OK)
+                                            emit_pass "tenants.onboard.${app_name}" \
+                                                "live ZATCA onboarding responder active for DBNAME=${ob_db} on control.zatca.onboard.${ob_db}.*"
+                                            ;;
+                                        NO_RESPONDER)
+                                            emit_warn "tenants.onboard.${app_name}" \
+                                                "no active ZATCA onboarding responder for DBNAME=${ob_db} (NATS 503 No Responders; backend ZATCA onboarding returns 503 until tenant is enabled in zatca_master)"
+                                            add_next_step "If tenant '${app_name%-backend}' (DBNAME=${ob_db}) uses ZATCA, verify it is registered/enabled in zatca_master and picked up by zatca-daemon"
+                                            ;;
+                                        UNEXPECTED_ACCEPT)
+                                            mark_failure "FAIL" "tenants.onboard.${app_name}" \
+                                                "SAFETY FAIL: empty onboarding probe for DBNAME=${ob_db} was unexpectedly accepted (${ob_detail})"
+                                            ;;
+                                        *)
+                                            emit_warn "tenants.onboard.${app_name}" \
+                                                "onboarding responder probe for DBNAME=${ob_db} did not complete (${ob_code}: ${ob_detail})"
+                                            ;;
+                                    esac
+                                done <<< "$tenant_ob_out"
+                            fi
                         fi
-                        if [ "$already_probed" = true ]; then
-                            emit_info "tenants.onboard.${app_name}" "DBNAME=${app_db_name} onboarding responder already checked in Stage 5 (--tenant-db)"
-                        elif [ -n "$EFFECTIVE_TENANT_DB_PREFIX" ] && [[ "$app_db_name" != "${EFFECTIVE_TENANT_DB_PREFIX}"* ]]; then
-                            emit_info "tenants.onboard.${app_name}" "skipped onboarding responder probe for DBNAME=${app_db_name} (outside active TENANT_DB_PREFIX=${EFFECTIVE_TENANT_DB_PREFIX})"
-                        else
-                            tenant_ob_out="$(
-                                run_direct_nats_probe \
-                                    "onboard" \
-                                    "$NATS_RESOLVED_SCHEME" \
-                                    "$NATS_RESOLVED_TCP_HOST" \
-                                    "$NATS_RESOLVED_PORT" \
-                                    "$NATS_RESOLVED_CONFIG_HOST" \
-                                    "$NATS_PROBE_TIMEOUT" \
-                                    "0" \
-                                    "" \
-                                    "$app_db_name" 2>/dev/null || true
-                            )"
-                            while IFS=$'\t' read -r ob_tag ob_db ob_st ob_code ob_detail; do
-                                if [ "$ob_tag" = "CONN" ] && [ "$ob_db" = "FAIL" ]; then
-                                    emit_warn "tenants.onboard.${app_name}" \
-                                        "onboarding responder probe for DBNAME=${app_db_name} could not reconnect to NATS (${ob_st}: ${ob_code})"
-                                    continue
-                                fi
-                                [ "$ob_tag" = "ONBOARD" ] || continue
-                                case "$ob_st" in
-                                    OK)
-                                        emit_pass "tenants.onboard.${app_name}" \
-                                            "live ZATCA onboarding responder active for DBNAME=${ob_db} on control.zatca.onboard.${ob_db}.*"
-                                        ;;
-                                    NO_RESPONDER)
-                                        emit_warn "tenants.onboard.${app_name}" \
-                                            "no active ZATCA onboarding responder for DBNAME=${ob_db} (NATS 503 No Responders; backend ZATCA onboarding returns 503 until tenant is enabled in zatca_master)"
-                                        add_next_step "If tenant '${app_name%-backend}' (DBNAME=${ob_db}) uses ZATCA, verify it is registered/enabled in zatca_master and picked up by zatca-daemon"
-                                        ;;
-                                    UNEXPECTED_ACCEPT)
-                                        mark_failure "FAIL" "tenants.onboard.${app_name}" \
-                                            "SAFETY FAIL: empty onboarding probe for DBNAME=${ob_db} was unexpectedly accepted (${ob_detail})"
-                                        ;;
-                                    *)
-                                        emit_warn "tenants.onboard.${app_name}" \
-                                            "onboarding responder probe for DBNAME=${ob_db} did not complete (${ob_code}: ${ob_detail})"
-                                        ;;
-                                esac
-                            done <<< "$tenant_ob_out"
+                    fi
+                    continue
+                fi
+
+                # Inspect actual running deployed container
+                app_cname="$(docker inspect --format '{{.Name}}' "$app_cid" 2>/dev/null | sed 's|^/||' || true)"
+                [ -n "$app_cname" ] || app_cname="$app_cid"
+                app_pid="$(docker inspect --format '{{.State.Pid}}' "$app_cid" 2>/dev/null || true)"
+                app_extra_hosts="$(docker inspect --format '{{json .HostConfig.ExtraHosts}}' "$app_cid" 2>/dev/null || true)"
+                app_env_json="$(docker inspect --format '{{json .Config.Env}}' "$app_cid" 2>/dev/null || true)"
+                app_gateway_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.Gateway}}{{"\n"}}{{end}}' "$app_cid" 2>/dev/null | awk 'NF {print $1; exit}' || true)"
+                app_etc_hosts="$(docker exec "$app_cid" cat /etc/hosts 2>/dev/null || true)"
+
+                if [ -z "$app_env_json" ]; then
+                    mark_failure "NOT VERIFIED" "tenants.deployed.env.${app_name}" \
+                        "could not inspect live environment of deployed container '${app_cname}'"
+                    continue
+                fi
+                append_running_env_secrets "$app_env_json"
+                if [ -z "$DEPLOYED_ENV_JSON_FILE" ]; then
+                    DEPLOYED_ENV_JSON_FILE="$(mktemp 2>/dev/null || true)"
+                    [ -z "$DEPLOYED_ENV_JSON_FILE" ] || chmod 600 "$DEPLOYED_ENV_JSON_FILE" 2>/dev/null || true
+                fi
+                if [ -z "$DEPLOYED_ENV_JSON_FILE" ]; then
+                    mark_failure "NOT VERIFIED" "tenants.deployed.nats.${app_name}" \
+                        "could not allocate secure temp file for deployed container '${app_cname}' credentials"
+                    continue
+                fi
+                printf '%s' "$app_env_json" > "$DEPLOYED_ENV_JSON_FILE"
+
+                deployed_audit="$(
+                    printf '%s\0%s\0%s\0%s' "$expected_nats_url" "${app_env_json:-}" "${app_extra_hosts:-}" "${app_etc_hosts:-}" | \
+                        python3 -c "$py_stage6_deployed_audit" "$app_name" "$app_cname" "${app_db_name:-}" "$EFFECTIVE_TENANT_DB_PREFIX" "$SECRETS_FILE" "${app_gateway_ip:-}" 2>/dev/null || true
+                )"
+                if [ -z "$deployed_audit" ]; then
+                    mark_failure "NOT VERIFIED" "tenants.deployed.env.${app_name}" \
+                        "could not audit live environment of deployed container '${app_cname}'"
+                    continue
+                fi
+
+                IFS=$'\x1f' read -r da_kind da_f1 da_f2 da_f3 da_f4 da_f5 da_f6 da_f7 da_f8 da_f9 <<< "$deployed_audit"
+                if [ "$da_kind" = "OUT_OF_SCOPE" ]; then
+                    emit_info "tenants.deployed.${app_name}" \
+                        "skipped deployed container '${app_cname}' (DBNAME=${da_f1} is outside active TENANT_DB_PREFIX=${EFFECTIVE_TENANT_DB_PREFIX})"
+                    continue
+                fi
+
+                live_env_status="$da_f1"
+                live_env_msg="$da_f2"
+                live_db_name="$da_f3"
+                live_url_valid="$da_f4"
+                live_scheme="$da_f5"
+                live_host="$da_f6"
+                live_port="$da_f7"
+                live_resolved_ip="$da_f8"
+                live_host_missing="$da_f9"
+
+                if [ "$live_env_status" = "PASS" ]; then
+                    emit_pass "tenants.deployed.env.${app_name}" "deployed container '${app_cname}': ${live_env_msg}"
+                else
+                    mark_failure "FAIL" "tenants.deployed.env.${app_name}" "deployed container '${app_cname}': ${live_env_msg}"
+                    tenant_short="${app_name%-backend}"
+                    add_next_step "Restart or redeploy '${app_name}' so running container '${app_cname}' loads updated NATS env and host-gateway mapping: bash scripts/deployctl.sh --config ${CONFIG_FILE} tenant update ${tenant_short} --restart"
+                fi
+
+                # Live NATS connection + JetStream + onboarding probe using deployed container's own live env & network path
+                if [ "$live_url_valid" != "1" ]; then
+                    mark_failure "FAIL" "tenants.deployed.nats.${app_name}" \
+                        "deployed container '${app_cname}' has missing or invalid live NATS_URL; cannot probe NATS connection"
+                    continue
+                fi
+                if [ "$live_host_missing" = "1" ]; then
+                    mark_failure "FAIL" "tenants.deployed.nats.${app_name}" \
+                        "deployed container '${app_cname}' cannot resolve NATS host '$(safe_display_value "$live_host")' (missing host.docker.internal mapping)"
+                    emit_hint "tenants.deployed.nats.${app_name}" \
+                        "Ensure --add-host=host.docker.internal:host-gateway is applied to Dokku app '${app_name}' and restart/redeploy it so the running container's /etc/hosts includes host.docker.internal."
+                    tenant_short="${app_name%-backend}"
+                    add_next_step "Apply host-gateway and restart '${app_name}': bash scripts/deployctl.sh --config ${CONFIG_FILE} tenant update ${tenant_short} --restart"
+                    continue
+                fi
+
+                deployed_probe_out=""
+                deployed_transport=""
+                can_use_netns=false
+                if [ "$HAS_NSENTER" = true ] && [[ "$app_pid" =~ ^[0-9]+$ ]] && [ "$app_pid" -gt 1 ]; then
+                    if [ "${live_host,,}" != "host.docker.internal" ] || [ -n "$live_resolved_ip" ]; then
+                        if nsenter -t "$app_pid" -n -- true >/dev/null 2>&1; then
+                            can_use_netns=true
                         fi
                     fi
                 fi
+                if [ "$can_use_netns" = true ]; then
+                    netns_dial_host="$live_host"
+                    [ -n "$live_resolved_ip" ] && netns_dial_host="$live_resolved_ip"
+                    deployed_transport="container_netns"
+                    deployed_probe_out="$(
+                        NATS_PROBE_TRANSPORT="netns" \
+                        NATS_PROBE_NETNS_PID="$app_pid" \
+                        NATS_PROBE_ENV_JSON_FILE="$DEPLOYED_ENV_JSON_FILE" \
+                        run_direct_nats_probe \
+                            "deployed_app" \
+                            "$live_scheme" \
+                            "$netns_dial_host" \
+                            "$live_port" \
+                            "$live_host" \
+                            "$NATS_PROBE_TIMEOUT" \
+                            "1" \
+                            "" \
+                            "$live_db_name" 2>/dev/null || true
+                    )"
+                fi
+
+                if [ -z "$deployed_transport" ] && [ "$live_scheme" = "nats" ]; then
+                    exec_nc_out="$(
+                        NATS_PROBE_TRANSPORT="exec_nc" \
+                        NATS_PROBE_EXEC_CID="$app_cid" \
+                        NATS_PROBE_ENV_JSON_FILE="$DEPLOYED_ENV_JSON_FILE" \
+                        run_direct_nats_probe \
+                            "deployed_app" \
+                            "$live_scheme" \
+                            "$live_host" \
+                            "$live_port" \
+                            "$live_host" \
+                            "$NATS_PROBE_TIMEOUT" \
+                            "1" \
+                            "" \
+                            "$live_db_name" 2>/dev/null || true
+                    )"
+                    if [ -n "$exec_nc_out" ] && ! printf '%s\n' "$exec_nc_out" | grep -q '^CONN	FAIL	exec_nc_unavailable	'; then
+                        deployed_transport="container_exec_nc"
+                        deployed_probe_out="$exec_nc_out"
+                    fi
+                fi
+
+                if [ -z "$deployed_transport" ]; then
+                    deployed_transport="host_with_deployed_env"
+                    emit_warn "tenants.deployed.netpath.${app_name}" \
+                        "could not probe from inside container '${app_cname}' network namespace (nsenter unavailable/unprivileged and container lacks nc); verifying deployed container's live NATS credentials from host instead — container-to-host bridge/firewall path was not directly exercised"
+                    host_dial_host="$live_host"
+                    case "${live_host,,}" in
+                        host.docker.internal|localhost|127.0.0.1|::1) host_dial_host="127.0.0.1" ;;
+                    esac
+                    deployed_probe_out="$(
+                        NATS_PROBE_TRANSPORT="direct" \
+                        NATS_PROBE_ENV_JSON_FILE="$DEPLOYED_ENV_JSON_FILE" \
+                        run_direct_nats_probe \
+                            "deployed_app" \
+                            "$live_scheme" \
+                            "$host_dial_host" \
+                            "$live_port" \
+                            "$live_host" \
+                            "$NATS_PROBE_TIMEOUT" \
+                            "1" \
+                            "" \
+                            "$live_db_name" 2>/dev/null || true
+                    )"
+                fi
+
+                if [ -z "$deployed_probe_out" ]; then
+                    mark_failure "NOT VERIFIED" "tenants.deployed.nats.${app_name}" \
+                        "deployed container '${app_cname}' NATS probe via ${deployed_transport} produced no output"
+                    continue
+                fi
+
+                while IFS=$'\t' read -r dtag df1 df2 df3 df4 df5 df6; do
+                    case "$dtag" in
+                        CONN)
+                            if [ "$df1" = "OK" ]; then
+                                DEPLOYED_APP_NATS_VERIFIED_COUNT=$((DEPLOYED_APP_NATS_VERIFIED_COUNT + 1))
+                                emit_pass "tenants.deployed.nats.${app_name}" \
+                                    "deployed container '${app_cname}' live NATS connection, auth, and PING/PONG succeeded via ${deployed_transport} (server=${df2} rtt=${df3}ms tls=${df4} jetstream=${df5})"
+                            else
+                                mark_failure "FAIL" "tenants.deployed.nats.${app_name}" \
+                                    "deployed container '${app_cname}' live NATS connection failed via ${deployed_transport} (${df2}: ${df3})"
+                                case "$df2" in
+                                    connection_refused|tcp_timeout|timeout|tcp_error)
+                                        if [ "$NATS_CONNECTION_OK" = true ] && [ "$deployed_transport" != "host_with_deployed_env" ]; then
+                                            emit_hint "tenants.deployed.nats.${app_name}" \
+                                                "Host-to-NATS succeeded in Stage 5 while deployed container '${app_cname}' failed (${df2}). Check NATS listen bind (not 127.0.0.1-only) and host firewall (ufw/iptables) blocking Docker bridge traffic to port ${live_port}."
+                                            add_next_step "Allow Docker bridge traffic to NATS port ${live_port} in host firewall (ufw/iptables) and confirm NATS binds a container-reachable interface (not 127.0.0.1 only)"
+                                        fi
+                                        ;;
+                                    auth_failed)
+                                        emit_hint "tenants.deployed.nats.${app_name}" \
+                                            "NATS server rejected the live NATS_USER/NATS_PASSWORD inside running container '${app_cname}'. Restart/redeploy '${app_name}' after updating Dokku NATS credentials."
+                                        tenant_short="${app_name%-backend}"
+                                        add_next_step "Restart or redeploy '${app_name}' to sync its running container NATS credentials: bash scripts/deployctl.sh --config ${CONFIG_FILE} tenant update ${tenant_short} --restart"
+                                        ;;
+                                    dns_failed)
+                                        emit_hint "tenants.deployed.nats.${app_name}" \
+                                            "Deployed container '${app_cname}' could not resolve '$(safe_display_value "$live_host")'. Confirm --add-host=host.docker.internal:host-gateway is applied and the container is restarted."
+                                        tenant_short="${app_name%-backend}"
+                                        add_next_step "Apply host-gateway and restart '${app_name}': bash scripts/deployctl.sh --config ${CONFIG_FILE} tenant update ${tenant_short} --restart"
+                                        ;;
+                                esac
+                            fi
+                            ;;
+                        JS)
+                            if [ "$df1" = "OK" ]; then
+                                emit_pass "tenants.deployed.jetstream.${app_name}" \
+                                    "deployed container '${app_cname}' queried JetStream stream=ZATCA via ${deployed_transport} (messages=${df2} consumers=${df3})"
+                            elif [ "$df2" = "stream_missing" ] && [ "$NATS_ONLY" = true ] && [ "$DAEMON_ENABLED" != true ]; then
+                                emit_warn "tenants.deployed.jetstream.${app_name}" \
+                                    "deployed container '${app_cname}' reached JetStream via ${deployed_transport}, but stream 'ZATCA' does not exist yet (ZATCA_DAEMON_ENABLED is disabled)"
+                            else
+                                mark_failure "FAIL" "tenants.deployed.jetstream.${app_name}" \
+                                    "deployed container '${app_cname}' JetStream stream 'ZATCA' check failed via ${deployed_transport} (${df2}: ${df3})"
+                            fi
+                            ;;
+                        ONBOARD)
+                            case "$df2" in
+                                OK)
+                                    emit_pass "tenants.onboard.${app_name}" \
+                                        "live ZATCA onboarding responder active for DBNAME=${df1} via deployed container '${app_cname}' (${deployed_transport}) on control.zatca.onboard.${df1}.*"
+                                    ;;
+                                NO_RESPONDER)
+                                    emit_warn "tenants.onboard.${app_name}" \
+                                        "no active ZATCA onboarding responder for DBNAME=${df1} via deployed container '${app_cname}' (NATS 503 No Responders; backend ZATCA onboarding returns 503 until tenant is enabled in zatca_master)"
+                                    add_next_step "If tenant '${app_name%-backend}' (DBNAME=${df1}) uses ZATCA, verify it is registered/enabled in zatca_master and picked up by zatca-daemon"
+                                    ;;
+                                UNEXPECTED_ACCEPT)
+                                    mark_failure "FAIL" "tenants.onboard.${app_name}" \
+                                        "SAFETY FAIL: empty onboarding probe for DBNAME=${df1} was unexpectedly accepted (${df4})"
+                                    ;;
+                                *)
+                                    emit_warn "tenants.onboard.${app_name}" \
+                                        "onboarding responder probe for DBNAME=${df1} via deployed container '${app_cname}' did not complete (${df3}: ${df4})"
+                                    ;;
+                            esac
+                            ;;
+                    esac
+                done <<< "$deployed_probe_out"
             fi
         done <<< "$backend_apps"
     fi
@@ -4494,7 +5344,13 @@ if [ "$VERIFICATION_OK" = true ]; then
     if [ "$DB_ONLY" = true ]; then
         printf 'OVERALL PASS | selected configuration and direct host-Bash MySQL database access verified without Docker; daemon runtime, /healthz, JetStream, and external invoice submission were not tested\n'
     elif [ "$NATS_ONLY" = true ]; then
-        printf 'OVERALL PASS | selected configuration and direct NATS connection verified without Docker or MySQL; daemon runtime, database access, /healthz, and external invoice submission were not tested\n'
+        if [ "$DEPLOYED_NATS_VERIFIED" = true ] || [ "$DEPLOYED_APP_NATS_VERIFIED_COUNT" -gt 0 ]; then
+            printf 'OVERALL PASS | selected configuration, direct NATS connection, and deployed container NATS verification passed (deployed_apps=%d); MySQL database access, /healthz, and external invoice submission were not tested\n' "$DEPLOYED_APP_NATS_VERIFIED_COUNT"
+        elif [ "$DOCKER_DAEMON_REACHABLE" = true ]; then
+            printf 'OVERALL PASS | selected configuration and direct NATS connection verified (no running deployed NATS or *-backend containers detected); MySQL database access, /healthz, and external invoice submission were not tested\n'
+        else
+            printf 'OVERALL PASS | selected configuration and direct NATS connection verified without Docker or MySQL; daemon runtime, database access, /healthz, and external invoice submission were not tested\n'
+        fi
     else
         printf 'OVERALL PASS | selected configuration, database access, direct NATS connection, active-branch consumer readiness, and daemon health verified; external invoice submission was not tested\n'
     fi

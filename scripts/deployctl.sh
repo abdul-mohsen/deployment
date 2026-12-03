@@ -45,11 +45,11 @@ Areas:
 
   stack restart [flags]              Restart Dokku/dashboard stack
   stack verify [flags]               Run full verbose ZATCA/environment setup verification
-  stack verify-nats [flags]          Direct host-to-NATS connection & JetStream verification (no Docker/MySQL)
+  stack verify-nats [flags]          Direct NATS & deployed container verification (no MySQL)
   stack rebuild-zatca-daemon [flags] Rebuild and recreate the ZATCA daemon image
   setup all|dokku|nats|verify|dev-tenant Bootstrap or verify server pieces
   verify [flags]                     Shortcut for full ZATCA/environment setup verification
-  nats verify [flags]                Direct host-to-NATS connection, auth, JetStream & onboarding responder check
+  nats verify [flags]                Direct NATS, JetStream, onboarding & deployed container NATS check
   db verify                          Check MySQL admin connectivity (Docker)
   db verify-zatca [flags]            Direct host-Bash MySQL verification for ZATCA credentials (no Docker)
   db migrate-master [flags]          Apply the ZATCA-owned master Goose artifact

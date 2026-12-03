@@ -90,6 +90,7 @@ echo
 echo "=== entrypoint wiring ==="
 for script in \
     scripts/deployctl.sh \
+    scripts/sync-tenant-nats.sh \
     scripts/update-tenant.sh \
     scripts/deploy-all.sh \
     scripts/init-tenant-db.sh \

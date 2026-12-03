@@ -160,6 +160,9 @@ sudo bash ./scripts/deployctl.sh --config=/secure/path/config.env db verify-zatc
 sudo bash ./scripts/verify-zatca-environment.sh --nats-only
 sudo bash ./scripts/deployctl.sh --config=/secure/path/config.env nats verify --tenant-db tenant_dev_acme
 sudo bash ./scripts/deployctl.sh --config=/secure/path/config.env stack verify-nats
+# sync drifted backend NATS credentials/host-gateway across tenants & re-verify live:
+sudo bash ./scripts/deployctl.sh --config /secure/path/config.env nats sync --dry-run
+sudo bash ./scripts/deployctl.sh --config /secure/path/config.env nats sync
 ```
 
 This is the single read-only, verbose, start-to-finish setup verifier. It runs
@@ -302,6 +305,34 @@ refresh command. `dashboard/docker-compose.zatca.yml` sets
 binding strictly loopback (`127.0.0.1:${ZATCA_NATS_MONITOR_PORT:-8222}:8222`);
 if an older running container lacks `NATS_MONITOR_HOST=0.0.0.0`, recreate it
 with `scripts/setup-zatca-daemon.sh --recreate` to resolve host `curl error 56`.
+
+### Syncing drifted backend NATS credentials across tenants
+
+If `verify-zatca-environment.sh --nats-only` reports Dokku or running-container
+`NATS_URL`, `NATS_USER`, `NATS_PASSWORD`, or `host.docker.internal:host-gateway`
+drift across tenant backends (for example after rotating NATS credentials in
+`config.env`), run the idempotent backend-only sync command:
+
+```bash
+# preview what would change without mutating Dokku or restarting containers:
+sudo bash ./scripts/deployctl.sh --config /secure/path/config.env nats sync --dry-run
+
+# sync all in-scope *-backend apps, restart/rebuild only affected running containers, and re-verify live:
+sudo bash ./scripts/deployctl.sh --config /secure/path/config.env nats sync
+
+# target one tenant only, or also start/restart stopped apps that had drift:
+sudo bash ./scripts/deployctl.sh --config /secure/path/config.env nats sync --tenant anime8
+sudo bash ./scripts/deployctl.sh --config /secure/path/config.env nats sync --include-stopped
+```
+
+`scripts/sync-tenant-nats.sh` (also reachable via `deployctl fleet sync-nats`)
+validates `config.env` NATS settings and security gates before changing any
+app, skips already-synced running backends, leaves stopped apps stopped after
+updating their Dokku config (unless `--include-stopped` is passed), uses
+`dokku ps:rebuild` when `host-gateway` was missing and `dokku ps:restart` when
+only NATS config changed, never touches frontends/databases/images, redacts
+`NATS_PASSWORD` from all output, and runs `verify-zatca-environment.sh --nats-only`
+afterwards (skip with `--no-verify` or `--no-restart`).
 
 ### Refreshing the daemon image
 

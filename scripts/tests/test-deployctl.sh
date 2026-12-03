@@ -92,6 +92,15 @@ expect_plan "bash scripts/verify-zatca-environment.sh --nats-only --tenant-db te
 expect_plan "bash scripts/verify-zatca-environment.sh --nats-only --config /opt/deployment/config.prod.env" \
     --config /opt/deployment/config.prod.env stack verify-nats
 
+expect_plan "bash scripts/sync-tenant-nats.sh --dry-run --config /opt/deployment/config.prod.env" \
+    --config /opt/deployment/config.prod.env nats sync --dry-run
+
+expect_plan "bash scripts/sync-tenant-nats.sh --tenant anime8 --config /opt/deployment/config.prod.env" \
+    --env-file=/opt/deployment/config.prod.env nats fix --tenant anime8
+
+expect_plan "bash scripts/sync-tenant-nats.sh --include-stopped --config /opt/deployment/config.prod.env" \
+    --config /opt/deployment/config.prod.env fleet sync-nats --include-stopped
+
 expect_plan "bash scripts/verify-zatca-environment.sh" \
     setup verify
 

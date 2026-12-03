@@ -7,7 +7,15 @@ cd "$REPO_DIR"
 VERIFY_SCRIPT="scripts/verify-zatca-environment.sh"
 COMPOSE_FILE="dashboard/docker-compose.zatca.yml"
 TEST_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TEST_ROOT"' EXIT
+MOCK_NATS_PID=""
+cleanup_test_root() {
+    if [ -n "${MOCK_NATS_PID:-}" ]; then
+        kill "$MOCK_NATS_PID" 2>/dev/null || true
+        wait "$MOCK_NATS_PID" 2>/dev/null || true
+    fi
+    rm -rf "$TEST_ROOT"
+}
+trap cleanup_test_root EXIT
 
 pass() { printf 'PASS: %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
@@ -55,17 +63,222 @@ DAEMON_REPORT_FILE="$TEST_ROOT/daemon-report.json"
 MOCK_VALID_IMAGE_ID="sha256:$(printf '%064d' 0 | tr '0' 'a')"
 MOCK_STALE_IMAGE_ID="sha256:$(printf '%064d' 0 | tr '0' 'b')"
 MOCK_DAEMON_REVISION="f5459d21579e3d08420371353d88ab0216e50b58"
+MOCK_NATS_CONFIG_FILE="$TEST_ROOT/mock-nats-config.json"
+MOCK_NATS_PORT_FILE="$TEST_ROOT/mock-nats-port"
+MOCK_NATS_SERVER_PY="$TEST_ROOT/mock-nats-server.py"
 mkdir -p "$TEST_REPO/scripts" "$TEST_REPO/dashboard" "$BIN" "$MOCK_HOME_DEFAULT"
 cp "$VERIFY_SCRIPT" "$TEST_REPO/scripts/"
 cp scripts/setup-zatca-daemon.sh scripts/health-zatca-daemon.sh scripts/lib.sh "$TEST_REPO/scripts/"
 cp "$COMPOSE_FILE" "$TEST_REPO/dashboard/"
 
+cat > "$MOCK_NATS_SERVER_PY" <<'PY'
+import json
+import socket
+import sys
+import threading
+
+cfg_path, port_path = sys.argv[1:3]
+
+def load_cfg():
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+def handle_client(conn):
+    try:
+        conn.settimeout(5.0)
+        cfg = load_cfg()
+        mode = cfg.get("mode", "normal")
+        if mode == "non_nats":
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            return
+        if mode == "tls_required":
+            info = {
+                "server_id": "MOCKNATS",
+                "version": "2.10.22-mock",
+                "proto": 1,
+                "headers": True,
+                "max_payload": 1048576,
+                "auth_required": True,
+                "tls_required": True,
+                "jetstream": True,
+            }
+            conn.sendall(("INFO " + json.dumps(info) + "\r\n").encode("utf-8"))
+            conn.recv(1024)
+            return
+
+        info = {
+            "server_id": "MOCKNATS",
+            "version": "2.10.22-mock",
+            "proto": 1,
+            "headers": True,
+            "max_payload": 1048576,
+            "auth_required": True,
+            "jetstream": False if mode == "js_disabled" else True,
+        }
+        conn.sendall(("INFO " + json.dumps(info) + "\r\n").encode("utf-8"))
+
+        buf = bytearray()
+        subs = {}
+        authed = False
+
+        def read_line():
+            while True:
+                idx = buf.find(b"\r\n")
+                if idx >= 0:
+                    line = bytes(buf[:idx])
+                    del buf[: idx + 2]
+                    return line
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+
+        def read_exact(n):
+            while len(buf) < n:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+            data = bytes(buf[:n])
+            del buf[:n]
+            return data
+
+        while True:
+            raw = read_line()
+            if raw is None:
+                return
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            parts = line.split()
+            op = parts[0].upper()
+            if op == "CONNECT":
+                try:
+                    cobj = json.loads(line[7:].strip())
+                except Exception:
+                    conn.sendall(b"-ERR 'Invalid CONNECT'\r\n")
+                    return
+                exp_user = cfg.get("user", "daemon-user")
+                exp_pass = cfg.get("pass", "NATS_PASSWORD_FIXTURE")
+                got_user = cobj.get("user", "")
+                got_pass = cobj.get("pass", "")
+                if got_user != exp_user or got_pass != exp_pass:
+                    if cfg.get("echo_secret_in_err"):
+                        msg = f"-ERR 'Authorization Violation for pass={got_pass}'\r\n"
+                    else:
+                        msg = "-ERR 'Authorization Violation'\r\n"
+                    conn.sendall(msg.encode("utf-8"))
+                    return
+                authed = True
+            elif op == "PING":
+                if not authed:
+                    conn.sendall(b"-ERR 'Authorization Violation'\r\n")
+                    return
+                conn.sendall(b"PONG\r\n")
+            elif op == "SUB":
+                # SUB <subject> <sid>
+                if len(parts) >= 3:
+                    subs[parts[1]] = parts[2]
+            elif op == "UNSUB":
+                pass
+            elif op == "PUB":
+                # PUB <subject> [reply-to] <#bytes>
+                if len(parts) == 4:
+                    subj, reply_to, nbytes = parts[1], parts[2], int(parts[3])
+                else:
+                    subj, reply_to, nbytes = parts[1], "", int(parts[2])
+                _payload = read_exact(nbytes)
+                _crlf = read_exact(2)
+                if _payload is None or _crlf is None:
+                    return
+                if not reply_to or reply_to not in subs:
+                    continue
+                sid = subs[reply_to]
+                if subj == "$JS.API.STREAM.INFO.ZATCA":
+                    js_mode = cfg.get("js_mode", "ok")
+                    if js_mode == "ok":
+                        body = json.dumps({
+                            "config": {"name": "ZATCA", "subjects": ["zatca.>"]},
+                            "state": {"messages": 2, "consumer_count": 1},
+                        }).encode("utf-8")
+                        conn.sendall(f"MSG {reply_to} {sid} {len(body)}\r\n".encode("utf-8") + body + b"\r\n")
+                    elif js_mode == "missing_stream":
+                        body = json.dumps({
+                            "error": {"code": 404, "err_code": 10059, "description": "stream not found"}
+                        }).encode("utf-8")
+                        conn.sendall(f"MSG {reply_to} {sid} {len(body)}\r\n".encode("utf-8") + body + b"\r\n")
+                    elif js_mode == "no_responders":
+                        hdr = b"NATS/1.0 503\r\n\r\n"
+                        conn.sendall(f"HMSG {reply_to} {sid} {len(hdr)} {len(hdr)}\r\n".encode("utf-8") + hdr + b"\r\n")
+                    elif js_mode == "permission_denied":
+                        conn.sendall(b"-ERR 'Permissions Violation for Publish to \"$JS.API.STREAM.INFO.ZATCA\"'\r\n")
+                elif subj.startswith("control.zatca.onboard."):
+                    tokens = subj.split(".")
+                    db_name = tokens[3] if len(tokens) >= 5 else ""
+                    responders = cfg.get("onboard_responders", {})
+                    action = responders.get(db_name, "no_responders")
+                    if action == "valid_reject":
+                        body = json.dumps({"accepted": False, "error": "tenant_key is required"}).encode("utf-8")
+                        conn.sendall(f"MSG {reply_to} {sid} {len(body)}\r\n".encode("utf-8") + body + b"\r\n")
+                    elif action == "unexpected_accept":
+                        body = json.dumps({"accepted": True}).encode("utf-8")
+                        conn.sendall(f"MSG {reply_to} {sid} {len(body)}\r\n".encode("utf-8") + body + b"\r\n")
+                    elif action == "invalid_json":
+                        body = b"not-json"
+                        conn.sendall(f"MSG {reply_to} {sid} {len(body)}\r\n".encode("utf-8") + body + b"\r\n")
+                    elif action == "permission_denied":
+                        conn.sendall(f"-ERR 'Permissions Violation for Publish to \"{subj}\"'\r\n".encode("utf-8"))
+                    else:
+                        hdr = b"NATS/1.0 503\r\n\r\n"
+                        conn.sendall(f"HMSG {reply_to} {sid} {len(hdr)} {len(hdr)}\r\n".encode("utf-8") + hdr + b"\r\n")
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(32)
+with open(port_path, "w", encoding="utf-8") as fh:
+    fh.write(str(srv.getsockname()[1]))
+
+while True:
+    try:
+        c, _ = srv.accept()
+        threading.Thread(target=handle_client, args=(c,), daemon=True).start()
+    except Exception:
+        break
+PY
+
+set_mock_nats_config() {
+    printf '%s\n' "$1" > "$MOCK_NATS_CONFIG_FILE"
+}
+
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{}}'
+python3 "$MOCK_NATS_SERVER_PY" "$MOCK_NATS_CONFIG_FILE" "$MOCK_NATS_PORT_FILE" &
+MOCK_NATS_PID=$!
+for _ in $(seq 1 50); do
+    [ -s "$MOCK_NATS_PORT_FILE" ] && break
+    sleep 0.05
+done
+MOCK_NATS_PORT="$(cat "$MOCK_NATS_PORT_FILE" 2>/dev/null || true)"
+[ -n "$MOCK_NATS_PORT" ] || fail "mock NATS TCP server failed to start"
+MOCK_CLOSED_NATS_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); p=s.getsockname()[1]; s.close(); print(p)')"
+
 write_config() {
-    cat > "$1" <<'CONFIG'
+    cat > "$1" <<CONFIG
 ZATCA_DAEMON_ENABLED=1
 ZATCA_DAEMON_IMAGE=local/zatca-daemon:verify-test
 ZATCA_DAEMON_CONTAINER=zatca-daemon-verify-test
 ZATCA_NATS_DATA_ROOT=/tmp/zatca-verify-test
+ZATCA_NATS_PORT=${MOCK_NATS_PORT}
 ZATCA_DB_USER=runtime-user
 ZATCA_DB_PASSWORD=DB_PASSWORD_FIXTURE
 MYSQL_HOST=db.test.internal
@@ -249,6 +462,7 @@ case "${1:-}" in
                         "NATS_PASSWORD: ${MOCK_TENANT_NATS_PASSWORD:-NATS_PASSWORD_FIXTURE}"
                     [ -z "${MOCK_TENANT_DB_HOST:-}" ] || printf 'DB_HOST: %s\n' "$MOCK_TENANT_DB_HOST"
                     [ -z "${MOCK_TENANT_DB_PORT:-}" ] || printf 'DB_PORT: %s\n' "$MOCK_TENANT_DB_PORT"
+                    [ -z "${MOCK_TENANT_DBNAME:-}" ] || printf 'DBNAME: %s\n' "$MOCK_TENANT_DBNAME"
                     ;;
                 docker-options:report)
                     printf '%s\n' "${MOCK_TENANT_DOCKER_OPTS---add-host=host.docker.internal:host-gateway}"
@@ -526,10 +740,12 @@ reset_mocks() {
     MOCK_TENANT_HOST="db.test.internal"
     MOCK_TENANT_DB_HOST=""
     MOCK_TENANT_DB_PORT=""
-    MOCK_TENANT_NATS_URL="nats://host.docker.internal:4222"
+    MOCK_TENANT_DBNAME=""
+    MOCK_TENANT_NATS_URL="nats://host.docker.internal:${MOCK_NATS_PORT}"
     MOCK_TENANT_NATS_USER="daemon-user"
     MOCK_TENANT_NATS_PASSWORD="NATS_PASSWORD_FIXTURE"
     MOCK_TENANT_DOCKER_OPTS="--add-host=host.docker.internal:host-gateway"
+    set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{}}'
     MOCK_HOME="$MOCK_HOME_DEFAULT"
     MOCK_MYSQL_HELP_MODE="ssl-mode"
     MOCK_MYSQL_TCP_MODE="pass"
@@ -585,7 +801,8 @@ run_verify() {
             MOCK_TENANT_HOST="${MOCK_TENANT_HOST:-db.test.internal}" \
             MOCK_TENANT_DB_HOST="${MOCK_TENANT_DB_HOST:-}" \
             MOCK_TENANT_DB_PORT="${MOCK_TENANT_DB_PORT:-}" \
-            MOCK_TENANT_NATS_URL="${MOCK_TENANT_NATS_URL:-nats://host.docker.internal:4222}" \
+            MOCK_TENANT_DBNAME="${MOCK_TENANT_DBNAME:-}" \
+            MOCK_TENANT_NATS_URL="${MOCK_TENANT_NATS_URL:-nats://host.docker.internal:${MOCK_NATS_PORT}}" \
             MOCK_TENANT_NATS_USER="${MOCK_TENANT_NATS_USER:-daemon-user}" \
             MOCK_TENANT_NATS_PASSWORD="${MOCK_TENANT_NATS_PASSWORD:-NATS_PASSWORD_FIXTURE}" \
             MOCK_TENANT_DOCKER_OPTS="${MOCK_TENANT_DOCKER_OPTS---add-host=host.docker.internal:host-gateway}" \
@@ -1158,7 +1375,7 @@ pass "32-byte AES-256 encryption key format is validated without leaking key mat
 # 7. Legacy standalone NATS container port conflict
 reset_mocks
 MOCK_DOCKER_PS="nats"
-MOCK_LEGACY_NATS_PORT="4222"
+MOCK_LEGACY_NATS_PORT="${MOCK_NATS_PORT}"
 run_verify
 [ "$RUN_STATUS" -ne 0 ] || fail "legacy NATS port conflict was accepted"
 contains "$OUTPUT" 'FAIL | host.nats_port_conflict' "legacy NATS port conflict was not flagged"
@@ -1516,5 +1733,207 @@ contains "$OUTPUT" 'INFO | env.parity.diff | TENANT_DB_PREFIX: expected=tenant_p
     "env.parity did not show TENANT_DB_PREFIX drift"
 assert_no_secret_fixtures
 pass "tenant DB prefix scoping validates derivation, conflicts, invalid syntax, and running env parity"
+
+echo
+echo "=== direct NATS connection & onboarding responder verification ==="
+
+# 23. Full mode verifies direct NATS connection + JetStream ZATCA stream alongside /healthz
+reset_mocks
+run_verify
+[ "$RUN_STATUS" -eq 0 ] || { cat "$OUTPUT" >&2; fail "full mode with live mock NATS failed (status=$RUN_STATUS)"; }
+contains "$OUTPUT" 'PASS | nats.connection | direct NATS connection, auth, and PING/PONG succeeded' \
+    "full mode did not report direct NATS connection PASS"
+contains "$OUTPUT" 'PASS | nats.jetstream | direct NATS JetStream query confirmed stream=ZATCA' \
+    "full mode did not report direct NATS JetStream PASS"
+contains "$OUTPUT" 'direct NATS connection, active-branch consumer readiness, and daemon health verified' \
+    "full mode OVERALL PASS did not mention direct NATS connection"
+assert_no_secret_fixtures
+pass "full mode verifies direct NATS connection, auth, PING/PONG, and JetStream stream=ZATCA"
+
+# 24. --nats-only verifies NATS + JetStream + --tenant-db live responder with zero Docker/MySQL calls
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{"tenant_dev_acme":"valid_reject"}}'
+cat > "$TEST_ROOT/nats-only.env" <<NATSONLY
+ZATCA_DAEMON_ENABLED=1
+NATS_URL=nats://host.docker.internal:${MOCK_NATS_PORT}
+ZATCA_NATS_PORT=${MOCK_NATS_PORT}
+NATS_USER=daemon-user
+NATS_PASSWORD=NATS_PASSWORD_FIXTURE
+NATSONLY
+chmod 600 "$TEST_ROOT/nats-only.env"
+run_verify "--config=$TEST_ROOT/nats-only.env" --nats-only --tenant-db tenant_dev_acme
+[ "$RUN_STATUS" -eq 0 ] || { cat "$OUTPUT" >&2; fail "--nats-only with live responder failed (status=$RUN_STATUS)"; }
+[ ! -s "$DOCKER_LOG" ] || { cat "$DOCKER_LOG" >&2; fail "--nats-only invoked Docker unexpectedly"; }
+[ ! -s "$MYSQL_LOG" ] || { cat "$MYSQL_LOG" >&2; fail "--nats-only invoked mysql unexpectedly"; }
+contains "$OUTPUT" 'INFO | nats.target | mode=direct_nats_tcp class=host_gateway scheme=nats host=127.0.0.1' \
+    "--nats-only did not map host.docker.internal to 127.0.0.1"
+contains "$OUTPUT" 'PASS | nats.connection |' "--nats-only did not verify direct NATS connection"
+contains "$OUTPUT" 'PASS | nats.jetstream | direct NATS JetStream query confirmed stream=ZATCA' \
+    "--nats-only did not verify JetStream ZATCA stream"
+contains "$OUTPUT" 'PASS | nats.onboard.tenant_dev_acme | live ZATCA onboarding responder active on control.zatca.onboard.tenant_dev_acme.*' \
+    "--nats-only did not verify --tenant-db onboarding responder"
+contains "$OUTPUT" 'OVERALL PASS | selected configuration and direct NATS connection verified without Docker or MySQL' \
+    "--nats-only OVERALL PASS wording mismatch"
+assert_no_secret_fixtures
+pass "--nats-only verifies direct NATS + JetStream + --tenant-db responder with zero Docker/MySQL calls"
+
+# 25. Direct NATS auth failure + shadowed earlier duplicate NATS_PASSWORD proof + secret redaction
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","echo_secret_in_err":true,"onboard_responders":{}}'
+cat > "$TEST_ROOT/nats-dup.env" <<NATSDUP
+ZATCA_DAEMON_ENABLED=1
+ZATCA_NATS_PORT=${MOCK_NATS_PORT}
+NATS_USER=daemon-user
+NATS_PASSWORD=NATS_PASSWORD_FIXTURE
+NATS_PASSWORD=SHADOWED_WRONG_NATS_PASSWORD_FIXTURE
+NATSDUP
+chmod 600 "$TEST_ROOT/nats-dup.env"
+run_verify --config "$TEST_ROOT/nats-dup.env" --nats-only
+[ "$RUN_STATUS" -eq 1 ] || { cat "$OUTPUT" >&2; fail "shadowed wrong NATS_PASSWORD did not exit 1 (status=$RUN_STATUS)"; }
+contains "$OUTPUT" 'WARN | config.duplicate_keys |' "duplicate NATS_PASSWORD warning missing"
+contains "$OUTPUT" 'FAIL | nats.connection | direct NATS connection failed (auth_failed:' \
+    "direct NATS auth failure was not classified as auth_failed"
+contains "$OUTPUT" 'WARN | nats.connection.shadowed_password | EARLIER shadowed NATS_PASSWORD on line 4' \
+    "shadowed earlier NATS_PASSWORD line was not proved via direct NATS auth"
+not_contains "$OUTPUT" 'SHADOWED_WRONG_NATS_PASSWORD_FIXTURE' "wrong shadowed NATS password leaked"
+assert_no_secret_fixtures
+pass "direct NATS auth failure detects shadowed earlier NATS_PASSWORD line and redacts secrets"
+
+# 26. Direct NATS transport/protocol failures: connection refused, tls_required mismatch, non-NATS banner
+reset_mocks
+cat > "$TEST_ROOT/nats-closed.env" <<NATSCLOSED
+ZATCA_DAEMON_ENABLED=1
+ZATCA_NATS_PORT=${MOCK_CLOSED_NATS_PORT}
+NATS_USER=daemon-user
+NATS_PASSWORD=NATS_PASSWORD_FIXTURE
+NATSCLOSED
+chmod 600 "$TEST_ROOT/nats-closed.env"
+run_verify --config "$TEST_ROOT/nats-closed.env" --nats-only
+[ "$RUN_STATUS" -eq 1 ] || fail "closed NATS port did not fail"
+contains "$OUTPUT" 'FAIL | nats.connection | direct NATS connection failed (connection_refused:' \
+    "closed port was not classified as connection_refused"
+
+reset_mocks
+set_mock_nats_config '{"mode":"tls_required"}'
+run_verify --config "$TEST_ROOT/nats-only.env" --nats-only
+[ "$RUN_STATUS" -eq 1 ] || fail "TLS-required mismatch did not fail"
+contains "$OUTPUT" 'FAIL | nats.connection | direct NATS connection failed (tls_required:' \
+    "TLS-required mismatch was not classified as tls_required"
+
+reset_mocks
+set_mock_nats_config '{"mode":"non_nats"}'
+run_verify --config "$TEST_ROOT/nats-only.env" --nats-only
+[ "$RUN_STATUS" -eq 1 ] || fail "non-NATS protocol banner did not fail"
+contains "$OUTPUT" 'FAIL | nats.connection | direct NATS connection failed (protocol_error:' \
+    "non-NATS banner was not classified as protocol_error"
+assert_no_secret_fixtures
+pass "direct NATS probe classifies connection_refused, tls_required mismatch, and non-NATS protocol_error"
+
+# 27. Direct NATS JetStream checks: jetstream_disabled, missing ZATCA stream (enabled=FAIL vs disabled=WARN), permission_denied
+reset_mocks
+set_mock_nats_config '{"mode":"js_disabled","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE"}'
+run_verify --config "$TEST_ROOT/nats-only.env" --nats-only
+[ "$RUN_STATUS" -eq 1 ] || fail "jetstream=false did not fail"
+contains "$OUTPUT" 'FAIL | nats.jetstream | direct NATS JetStream stream '\''ZATCA'\'' check failed (jetstream_disabled:' \
+    "jetstream=false was not flagged as jetstream_disabled"
+
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"missing_stream"}'
+run_verify --config "$TEST_ROOT/nats-only.env" --nats-only
+[ "$RUN_STATUS" -eq 1 ] || fail "missing ZATCA stream with ZATCA_DAEMON_ENABLED=1 did not fail"
+contains "$OUTPUT" 'FAIL | nats.jetstream | direct NATS JetStream stream '\''ZATCA'\'' check failed (stream_missing:' \
+    "missing ZATCA stream was not flagged as stream_missing"
+
+cat > "$TEST_ROOT/nats-standalone.env" <<NATSSTANDALONE
+ZATCA_DAEMON_ENABLED=0
+NATS_PORT=${MOCK_NATS_PORT}
+NATS_USER=daemon-user
+NATS_PASSWORD=NATS_PASSWORD_FIXTURE
+NATSSTANDALONE
+chmod 600 "$TEST_ROOT/nats-standalone.env"
+run_verify --config "$TEST_ROOT/nats-standalone.env" --nats-only
+[ "$RUN_STATUS" -eq 0 ] || { cat "$OUTPUT" >&2; fail "--nats-only with ZATCA_DAEMON_ENABLED=0 should WARN (not FAIL) on missing ZATCA stream"; }
+contains "$OUTPUT" "WARN | nats.jetstream | JetStream is reachable directly over NATS, but stream 'ZATCA' does not exist yet" \
+    "missing ZATCA stream with ZATCA_DAEMON_ENABLED=0 did not emit WARN"
+
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"permission_denied"}'
+run_verify --config "$TEST_ROOT/nats-only.env" --nats-only
+[ "$RUN_STATUS" -eq 1 ] || fail "JetStream permission_denied did not fail"
+contains "$OUTPUT" 'FAIL | nats.jetstream | direct NATS JetStream stream '\''ZATCA'\'' check failed (permission_denied:' \
+    "JetStream permission violation was not classified as permission_denied"
+assert_no_secret_fixtures
+pass "direct NATS JetStream probe validates jetstream_disabled, stream_missing (enabled vs standalone), and permission_denied"
+
+# 28. --tenant-db responder 503 No Responders -> FAIL, unexpected_accept safety guard -> FAIL, and CLI flag validation -> exit 2
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{}}'
+run_verify --config "$TEST_ROOT/nats-only.env" --nats-only --tenant-db=tenant_dev_missing
+[ "$RUN_STATUS" -eq 1 ] || fail "missing --tenant-db onboarding responder (503) did not fail"
+contains "$OUTPUT" 'FAIL | nats.onboard.tenant_dev_missing | no active ZATCA onboarding responder subscribed on control.zatca.onboard.tenant_dev_missing.* (NATS 503 No Responders)' \
+    "503 No Responders on --tenant-db was not reported clearly"
+
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{"tenant_dev_bad":"unexpected_accept"}}'
+run_verify --config "$TEST_ROOT/nats-only.env" --nats-only --tenant-db tenant_dev_bad
+[ "$RUN_STATUS" -eq 1 ] || fail "unexpected_accept on empty validation probe did not fail"
+contains "$OUTPUT" 'FAIL | nats.onboard.tenant_dev_bad | SAFETY FAIL:' \
+    "safety fail on unexpected_accept was not emitted"
+
+run_verify --config "$TEST_ROOT/nats-only.env" --db-only --nats-only
+[ "$RUN_STATUS" -eq 2 ] || fail "--db-only --nats-only combination did not exit 2"
+run_verify --config "$TEST_ROOT/nats-only.env" --db-only --tenant-db tenant_dev_acme
+[ "$RUN_STATUS" -eq 2 ] || fail "--db-only --tenant-db combination did not exit 2"
+run_verify --config "$TEST_ROOT/nats-only.env" --nats-only --tenant-db 'bad-tenant!'
+[ "$RUN_STATUS" -eq 2 ] || fail "invalid --tenant-db identifier did not exit 2"
+assert_no_secret_fixtures
+pass "--tenant-db responder probes detect 503 No Responders, safety guard unexpected_accept, and invalid CLI combinations"
+
+# 29. Stage 6 Dokku tenant DBNAME onboarding responder check respects TENANT_DB_PREFIX scoping
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{"tenant_dev_acme":"valid_reject"}}'
+cp "$TEST_REPO/config.env" "$TEST_ROOT/stage6-onboard.env"
+printf '\nTENANT_NAME_PREFIX=dev-\n' >> "$TEST_ROOT/stage6-onboard.env"
+python3 - "$COMPOSE_JSON_FILE" "$RUNNING_ENV_FILE" <<'PY'
+import json, sys
+c_path, r_path = sys.argv[1:3]
+c = json.load(open(c_path, encoding="utf-8"))
+c["services"]["zatca-daemon"]["environment"]["TENANT_NAME_PREFIX"] = "dev-"
+c["services"]["zatca-daemon"]["environment"]["TENANT_DB_PREFIX"] = ""
+json.dump(c, open(c_path, "w", encoding="utf-8"))
+r = json.load(open(r_path, encoding="utf-8"))
+r.extend(["TENANT_NAME_PREFIX=dev-", "TENANT_DB_PREFIX="])
+json.dump(r, open(r_path, "w", encoding="utf-8"))
+PY
+MOCK_DOCKER_PS="dokku"
+MOCK_TENANT_DBNAME="tenant_dev_acme"
+run_verify --config "$TEST_ROOT/stage6-onboard.env"
+[ "$RUN_STATUS" -eq 0 ] || { cat "$OUTPUT" >&2; fail "Stage 6 in-scope tenant onboarding PASS check failed"; }
+contains "$OUTPUT" 'PASS | tenants.onboard.acme-backend | live ZATCA onboarding responder active for DBNAME=tenant_dev_acme' \
+    "Stage 6 did not report PASS for active in-scope tenant onboarding responder"
+
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"NATS_PASSWORD_FIXTURE","js_mode":"ok","onboard_responders":{}}'
+run_verify --config "$TEST_ROOT/stage6-onboard.env"
+[ "$RUN_STATUS" -eq 0 ] || { cat "$OUTPUT" >&2; fail "Stage 6 advisory 503 warning should not break unrelated daemon checks"; }
+contains "$OUTPUT" 'WARN | tenants.onboard.acme-backend | no active ZATCA onboarding responder for DBNAME=tenant_dev_acme (NATS 503 No Responders' \
+    "Stage 6 did not warn on 503 No Responders for in-scope Dokku tenant"
+
+MOCK_TENANT_DBNAME="tenant_prod_other"
+run_verify --config "$TEST_ROOT/stage6-onboard.env"
+[ "$RUN_STATUS" -eq 0 ] || { cat "$OUTPUT" >&2; fail "Stage 6 out-of-scope tenant skip failed"; }
+contains "$OUTPUT" 'INFO | tenants.onboard.acme-backend | skipped onboarding responder probe for DBNAME=tenant_prod_other (outside active TENANT_DB_PREFIX=tenant_dev_)' \
+    "Stage 6 did not skip out-of-scope tenant DBNAME"
+assert_no_secret_fixtures
+pass "Stage 6 probes in-scope Dokku tenant DBNAME onboarding responders and skips out-of-scope prefixes"
+
+# 30. Full mode fails when /healthz passes but direct NATS client connection fails
+reset_mocks
+set_mock_nats_config '{"mode":"normal","user":"daemon-user","pass":"DIFFERENT_SERVER_NATS_PASS","js_mode":"ok"}'
+run_verify
+[ "$RUN_STATUS" -eq 1 ] || fail "full mode passed even though direct NATS auth failed"
+contains "$OUTPUT" 'FAIL | nats.connection | direct NATS connection failed (auth_failed:' \
+    "full mode did not fail on broken direct NATS auth"
+contains "$OUTPUT" 'PASS | daemon.health |' "monitor health should still have been checked independently"
+not_contains "$OUTPUT" 'OVERALL PASS' "broken direct NATS auth must not produce OVERALL PASS"
+assert_no_secret_fixtures
+pass "full mode catches broken client-facing NATS credentials even when /healthz passes"
 
 printf '\nAll environment-verifier wrapper tests passed.\n'

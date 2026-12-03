@@ -138,11 +138,13 @@ selected dashboard container(s) are started before `zatca-daemon`, so a ZATCA
 readiness failure still exits non-zero (fail-fast) without leaving the
 dashboard stopped.
 
-### Verifying the configured environment and database access
+### Verifying the configured environment, database access, and NATS connection
 
 Run this on the Dokku host after updating the protected `config.env`, with
 access to the Docker daemon (or run `--db-only` / `db verify-zatca` for direct
-host-Bash MySQL verification with zero Docker calls):
+host-Bash MySQL verification with zero Docker calls, or `--nats-only` /
+`nats verify` for direct host-to-NATS verification with zero Docker/MySQL
+calls):
 
 ```bash
 sudo bash ./scripts/verify-zatca-environment.sh
@@ -153,6 +155,10 @@ sudo bash ./scripts/deployctl.sh --config /secure/path/config.env stack verify -
 # direct host-Bash MySQL verification only (no Docker):
 sudo bash ./scripts/verify-zatca-environment.sh --db-only --verbose
 sudo bash ./scripts/deployctl.sh --config=/secure/path/config.env db verify-zatca --verbose
+# direct host-to-NATS connection, auth, JetStream & optional onboarding responder check (no Docker/MySQL):
+sudo bash ./scripts/verify-zatca-environment.sh --nats-only
+sudo bash ./scripts/deployctl.sh --config=/secure/path/config.env nats verify --tenant-db tenant_dev_acme
+sudo bash ./scripts/deployctl.sh --config=/secure/path/config.env stack verify-nats
 ```
 
 This is the single read-only, verbose, start-to-finish setup verifier. It runs
@@ -210,16 +216,38 @@ Steps** without requiring manual daemon flags or per-shell path variables:
      verdict. When Docker `zatca-check` passes while host `127.0.0.1` is
      denied, host TCP is reported as `INFO` so Docker-subnet-only grants never
      cause false failures.
-5. **Stage 5 — Live Daemon Health, Readiness & JetStream**: runs authenticated
-   `/healthz` and `/jsz` checks via `health-zatca-daemon.sh`, prints JetStream
-   counters (`messages`, `consumers`, `pending`, `ack_pending`, `redelivered`),
-   surfaces allow-listed redacted `/healthz` readiness reasons on HTTP 503,
-   correlates `curl error 56` directly to Stage 3 `NATS_MONITOR_HOST` if
-   misconfigured, and tails bounded secret-redacted daemon logs on failure.
+5. **Stage 5 — Direct NATS Connection, Daemon Health, Readiness & JetStream**:
+   - **Direct NATS wire-protocol verification** (stdlib Python 3, zero external
+     client binaries; runs in both full mode and `--nats-only` mode): opens a
+     direct TCP (or TLS STARTTLS for `tls://`) connection to the resolved NATS
+     endpoint (`NATS_URL` or `127.0.0.1:${ZATCA_NATS_PORT:-4222}`, mapping
+     `host.docker.internal` to `127.0.0.1` on the host), verifies the server
+     `INFO` banner, TLS compatibility, `NATS_USER`/`NATS_PASSWORD` `CONNECT`
+     authentication, `PING`/`PONG` round-trip latency, and a read-only
+     JetStream `$JS.API.STREAM.INFO.ZATCA` stream query. On authentication
+     failure, checks earlier shadowed duplicate `NATS_PASSWORD` lines in
+     `config.env` without printing credentials. When `--tenant-db DB_NAME` is
+     supplied (repeatable), sends a side-effect-free validation probe on
+     `control.zatca.onboard.<DB_NAME>.0` (rejected synchronously by
+     `DecodeOnboardRequest` before DB/Fatoora/alert work) to prove a live
+     `zatca-daemon` onboarding responder is subscribed rather than returning
+     NATS `503 No Responders`.
+   - **Live Daemon Monitor Health** (skipped in `--db-only` and `--nats-only`
+     modes): runs authenticated `/healthz` and `/jsz` checks via
+     `health-zatca-daemon.sh`, prints JetStream counters (`messages`,
+     `consumers`, `pending`, `ack_pending`, `redelivered`), surfaces
+     allow-listed redacted `/healthz` readiness reasons on HTTP 503, correlates
+     `curl error 56` directly to Stage 3 `NATS_MONITOR_HOST` if misconfigured,
+     and tails bounded secret-redacted daemon logs on failure.
 6. **Stage 6 — Tenant Backend Wiring (Dokku)**: when the `dokku` container is
-   running, checks every `*-backend` app for `host.docker.internal:host-gateway`,
-   `NATS_URL`, `NATS_USER`, boolean `NATS_PASSWORD` alignment, `HOST`
-   (`<host>:<port>` or bare `<host>`), `DB_HOST`, and `DB_PORT`.
+   running (skipped in `--db-only` and `--nats-only` modes), checks every
+   `*-backend` app for `host.docker.internal:host-gateway`, `NATS_URL`,
+   `NATS_USER`, boolean `NATS_PASSWORD` alignment, `HOST` (`<host>:<port>` or
+   bare `<host>`), `DB_HOST`, and `DB_PORT`. When `DBNAME` is configured and
+   within the active `TENANT_DB_PREFIX` scope (and Stage 5 direct NATS
+   succeeded), runs the same side-effect-free `control.zatca.onboard.<DBNAME>.0`
+   responder check per tenant (`WARN` on `503 No Responders`, `FAIL` if an
+   empty probe were ever accepted).
 
 By default, the verifier selects only the deployment repository's `config.env`;
 it never falls back to `.env`, shell variables, or another file. Supported
@@ -229,18 +257,22 @@ flags (both `--flag VALUE` and `--flag=VALUE` forms work):
 sudo bash ./scripts/verify-zatca-environment.sh --env-file=/secure/path/config.env
 sudo bash ./scripts/verify-zatca-environment.sh --config /secure/path/config.env --install-env /secure/path/install.env --verbose
 sudo bash ./scripts/verify-zatca-environment.sh --config /secure/path/config.env --db-only --verbose
+sudo bash ./scripts/verify-zatca-environment.sh --config /secure/path/config.env --nats-only --tenant-db tenant_dev_acme
 ```
 
 Each check reports `PASS`, `WARN`, `INFO`, `FAIL`, or `NOT VERIFIED`. Exit
 status `0` means all required checks passed (`OVERALL PASS`), `1` means at
-least one runtime, image, database, or health check failed or remains unknown,
-and `2` means invocation or blocking selected-configuration validation
+least one runtime, image, database, NATS, or health check failed or remains
+unknown, and `2` means invocation or blocking selected-configuration validation
 prevented verification. Overall success covers configuration, database access,
-consumer readiness, and daemon health only; it does not test external invoice
-submission. The verifier performs no persistent database writes, NATS
-publishes, or invoice submissions, and centrally scrubs all passwords,
-encryption keys, tokens, DSN credentials, and auth headers across every
-diagnostic line and container log tail.
+direct NATS connectivity, consumer readiness, and daemon health only; it does
+not test external invoice submission. The verifier performs no persistent
+database writes, JetStream message publishes, or invoice submissions (its
+optional onboarding responder probe uses core NATS request/reply with an empty
+validation-only payload that `zatca-daemon` rejects synchronously without side
+effects), and centrally scrubs all passwords, encryption keys, tokens, DSN
+credentials, and auth headers across every diagnostic line and container log
+tail.
 
 MySQL error 1045 means the server denied the tested daemon connection; it does
 not prove the password is wrong. A successful Dokku admin test does not verify

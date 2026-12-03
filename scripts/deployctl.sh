@@ -45,9 +45,11 @@ Areas:
 
   stack restart [flags]              Restart Dokku/dashboard stack
   stack verify [flags]               Run full verbose ZATCA/environment setup verification
+  stack verify-nats [flags]          Direct host-to-NATS connection & JetStream verification (no Docker/MySQL)
   stack rebuild-zatca-daemon [flags] Rebuild and recreate the ZATCA daemon image
   setup all|dokku|nats|verify|dev-tenant Bootstrap or verify server pieces
   verify [flags]                     Shortcut for full ZATCA/environment setup verification
+  nats verify [flags]                Direct host-to-NATS connection, auth, JetStream & onboarding responder check
   db verify                          Check MySQL admin connectivity (Docker)
   db verify-zatca [flags]            Direct host-Bash MySQL verification for ZATCA credentials (no Docker)
   db migrate-master [flags]          Apply the ZATCA-owned master Goose artifact
@@ -247,8 +249,20 @@ stack_cmd() {
         status) run_script status.sh "$@" ;;
         restart) run_script restart-stack.sh "$@" ;;
         verify|verify-zatca|zatca-verify) run_script verify-zatca-environment.sh "$@" ;;
+        verify-nats|nats-verify) run_script verify-zatca-environment.sh --nats-only "$@" ;;
         rebuild-zatca-daemon|refresh-zatca-daemon) run_script rebuild-zatca-daemon.sh "$@" ;;
         *) die "unknown stack command: $verb" ;;
+    esac
+}
+
+nats_cmd() {
+    local verb="${1:-verify}"
+    shift || true
+    case "$verb" in
+        verify|check|verify-zatca)
+            run_script verify-zatca-environment.sh --nats-only "$@"
+            ;;
+        *) die "unknown nats command: $verb" ;;
     esac
 }
 
@@ -376,6 +390,7 @@ case "$cmd" in
     stack) stack_cmd "$@" ;;
     setup) setup_cmd "$@" ;;
     verify|verify-zatca|zatca-verify) run_script verify-zatca-environment.sh "$@" ;;
+    nats) nats_cmd "$@" ;;
     db) db_cmd "$@" ;;
     dokku) dokku_cmd "$@" ;;
     webhook) webhook_cmd "$@" ;;

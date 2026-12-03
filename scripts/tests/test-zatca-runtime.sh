@@ -141,6 +141,11 @@ echo "=== deployctl command mapping ==="
     "bash scripts/verify-zatca-environment.sh" ] || fail "setup verify mapping"
 [ "$(bash scripts/deployctl.sh --plan stack verify)" = \
     "bash scripts/verify-zatca-environment.sh" ] || fail "stack verify mapping"
+[ "$(bash scripts/deployctl.sh --plan stack verify-nats)" = \
+    "bash scripts/verify-zatca-environment.sh --nats-only" ] || fail "stack verify-nats mapping"
+[ "$(bash scripts/deployctl.sh --plan --config /opt/deployment/config.env nats verify --tenant-db tenant_dev_acme)" = \
+    "bash scripts/verify-zatca-environment.sh --nats-only --tenant-db tenant_dev_acme --config /opt/deployment/config.env" ] \
+    || fail "nats verify config forwarding"
 [ "$(bash scripts/deployctl.sh --plan --config /opt/deployment/config.env setup verify)" = \
     "bash scripts/verify-zatca-environment.sh --config /opt/deployment/config.env" ] \
     || fail "setup verify config forwarding"

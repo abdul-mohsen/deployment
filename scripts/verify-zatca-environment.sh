@@ -11,9 +11,12 @@ ARG_EXPLICIT_CONFIG=false
 ARG_INSTALL_ENV=""
 ARG_VERBOSE=false
 ARG_DB_ONLY=false
+ARG_NATS_ONLY=false
+ARG_TENANT_DBS=()
 
 SECRETS_FILE=""
 SHADOWED_PASSWORDS_FILE=""
+SHADOWED_NATS_PASSWORDS_FILE=""
 DEPLOY_ADMIN_CREDS_FILE=""
 HOST_MYSQL_ERR_FILE=""
 STAGE1_ERR_FILE=""
@@ -27,6 +30,7 @@ cleanup_diagnostics() {
     for f in \
         "$SECRETS_FILE" \
         "$SHADOWED_PASSWORDS_FILE" \
+        "$SHADOWED_NATS_PASSWORDS_FILE" \
         "$DEPLOY_ADMIN_CREDS_FILE" \
         "$HOST_MYSQL_ERR_FILE" \
         "$STAGE1_ERR_FILE" \
@@ -45,7 +49,8 @@ Usage: scripts/verify-zatca-environment.sh [OPTIONS]
 
 Run a read-only, verbose, start-to-finish verification of the ZATCA deployment
 configuration, host readiness, Compose resolution, running daemon parity,
-direct host-Bash and Docker database access, live readiness/JetStream health,
+direct host-Bash and Docker database access, direct NATS client connectivity
+and JetStream stream verification, live readiness/JetStream monitor health,
 and Dokku tenant wiring.
 
 Options:
@@ -59,13 +64,21 @@ Options:
                                   (zero Docker calls; checks credentials, plaintext TCP,
                                   socket fallback, shadowed duplicate lines, grants, and
                                   non-secret mysql.user metadata)
+  --nats-only                     Run direct host-to-NATS verification only
+                                  (zero Docker/MySQL calls; checks TCP/TLS handshake,
+                                  NATS_USER/NATS_PASSWORD auth, PING/PONG, read-only
+                                  JetStream ZATCA stream query, shadowed duplicate
+                                  NATS_PASSWORD, and optional --tenant-db responder probes)
+  --tenant-db DB_NAME             Verify a live ZATCA onboarding responder on
+                                  control.zatca.onboard.<DB_NAME>.* using a side-effect-free
+                                  validation probe (repeatable; also --tenant-db=DB_NAME)
   --verbose, -v                   Include full non-secret mapped daemon env table,
                                   matching drift details, grant lines, and deeper logs
   -h, --help                      Show this help
 
 Exit codes:
   0  All required verification checks passed (OVERALL PASS)
-  1  One or more runtime, image, database, or health checks failed or remain unverified
+  1  One or more runtime, image, database, NATS, or health checks failed or remain unverified
   2  Invocation error, unreadable/unparseable config, or blocking configuration error
 USAGE
 }
@@ -107,6 +120,24 @@ while [ "$#" -gt 0 ]; do
             ARG_DB_ONLY=true
             shift
             ;;
+        --nats-only)
+            ARG_NATS_ONLY=true
+            shift
+            ;;
+        --tenant-db)
+            [ "$#" -ge 2 ] || config_error "--tenant-db requires a database name"
+            [ -n "$2" ] || config_error "--tenant-db requires a database name"
+            [[ "$2" =~ ^[A-Za-z0-9_]{1,64}$ ]] || config_error "--tenant-db must be a valid MySQL database identifier (1-64 ASCII letters, digits, or underscores)"
+            ARG_TENANT_DBS+=("$2")
+            shift 2
+            ;;
+        --tenant-db=*)
+            arg_val="${1#*=}"
+            [ -n "$arg_val" ] || config_error "--tenant-db requires a database name"
+            [[ "$arg_val" =~ ^[A-Za-z0-9_]{1,64}$ ]] || config_error "--tenant-db must be a valid MySQL database identifier (1-64 ASCII letters, digits, or underscores)"
+            ARG_TENANT_DBS+=("$arg_val")
+            shift
+            ;;
         --verbose|-v)
             ARG_VERBOSE=true
             shift
@@ -120,6 +151,13 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+if [ "$ARG_DB_ONLY" = true ] && [ "$ARG_NATS_ONLY" = true ]; then
+    config_error "--db-only and --nats-only cannot be combined"
+fi
+if [ "$ARG_DB_ONLY" = true ] && [ "${#ARG_TENANT_DBS[@]}" -gt 0 ]; then
+    config_error "--tenant-db cannot be combined with --db-only"
+fi
 
 if [ "$ARG_EXPLICIT_CONFIG" = true ] && [[ "$ARG_CONFIG_FILE" != /* ]]; then
     ARG_CONFIG_FILE="${PWD}/${ARG_CONFIG_FILE}"
@@ -140,6 +178,7 @@ readonly EXPLICIT_CONFIG="$ARG_EXPLICIT_CONFIG"
 readonly EXPLICIT_INSTALL_ENV="$ARG_INSTALL_ENV"
 readonly VERBOSE="$ARG_VERBOSE"
 readonly DB_ONLY="$ARG_DB_ONLY"
+readonly NATS_ONLY="$ARG_NATS_ONLY"
 
 set +e
 set -a
@@ -505,13 +544,17 @@ case "${ZATCA_DAEMON_ENABLED:-}" in
     1|true|yes) DAEMON_ENABLED=true ;;
 esac
 
+EFFECTIVE_TENANT_DB_PREFIX=""
+
 if [ "$HAS_PYTHON" = true ]; then
     SHADOWED_PASSWORDS_FILE="$(mktemp 2>/dev/null || true)"
     [ -z "$SHADOWED_PASSWORDS_FILE" ] || chmod 600 "$SHADOWED_PASSWORDS_FILE" 2>/dev/null || true
+    SHADOWED_NATS_PASSWORDS_FILE="$(mktemp 2>/dev/null || true)"
+    [ -z "$SHADOWED_NATS_PASSWORDS_FILE" ] || chmod 600 "$SHADOWED_NATS_PASSWORDS_FILE" 2>/dev/null || true
     DEPLOY_ADMIN_CREDS_FILE="$(mktemp 2>/dev/null || true)"
     [ -z "$DEPLOY_ADMIN_CREDS_FILE" ] || chmod 600 "$DEPLOY_ADMIN_CREDS_FILE" 2>/dev/null || true
     stage1_output="$(
-        python3 - "$SELECTED_CONFIG_FILE" "$EXPLICIT_INSTALL_ENV" "$VERBOSE" "$SECRETS_FILE" "$DB_ONLY" "$SHADOWED_PASSWORDS_FILE" "$DEPLOY_ADMIN_CREDS_FILE" <<'PY'
+        python3 - "$SELECTED_CONFIG_FILE" "$EXPLICIT_INSTALL_ENV" "$VERBOSE" "$SECRETS_FILE" "$DB_ONLY" "$NATS_ONLY" "$SHADOWED_PASSWORDS_FILE" "$SHADOWED_NATS_PASSWORDS_FILE" "$DEPLOY_ADMIN_CREDS_FILE" <<'PY'
 import base64
 import datetime
 import ipaddress
@@ -521,9 +564,10 @@ import re
 import stat
 import sys
 
-cfg_path, explicit_install, verbose_str, secrets_path, db_only_str, shadowed_path, deploy_admin_path = sys.argv[1:8]
+cfg_path, explicit_install, verbose_str, secrets_path, db_only_str, nats_only_str, shadowed_path, shadowed_nats_path, deploy_admin_path = sys.argv[1:10]
 verbose = verbose_str == "true"
 db_only = db_only_str == "true"
+nats_only = nats_only_str == "true"
 cfg_dir = os.path.dirname(os.path.abspath(cfg_path))
 
 secrets = []
@@ -683,6 +727,23 @@ if shadowed_path and "ZATCA_DB_PASSWORD" in raw_occurrences and len(raw_occurren
         except OSError:
             pass
 
+# Record distinct shadowed NATS_PASSWORD values (line + value) privately for Stage 5 direct NATS probe
+if shadowed_nats_path and "NATS_PASSWORD" in raw_occurrences and len(raw_occurrences["NATS_PASSWORD"]) > 1:
+    eff_nats_pass = env_get("NATS_PASSWORD", "")
+    last_nats_line = raw_occurrences["NATS_PASSWORD"][-1][0]
+    seen_nats_vals = {eff_nats_pass}
+    nats_candidates = []
+    for ln, val in raw_occurrences["NATS_PASSWORD"][:-1]:
+        if val and val not in seen_nats_vals:
+            seen_nats_vals.add(val)
+            nats_candidates.append({"line": ln, "effective_line": last_nats_line, "value": val})
+    if nats_candidates:
+        try:
+            with open(shadowed_nats_path, "w", encoding="utf-8") as fh:
+                json.dump(nats_candidates, fh)
+        except OSError:
+            pass
+
 if dollar_keys:
     emit(
         "WARN",
@@ -713,6 +774,8 @@ enabled_raw = env_get("ZATCA_DAEMON_ENABLED", "")
 daemon_enabled = enabled_raw in ("1", "true", "yes")
 if db_only:
     emit("INFO", "config.enabled", f"ZATCA_DAEMON_ENABLED={safe_nonsecret(enabled_raw)} (not gating --db-only host MySQL check)")
+elif nats_only:
+    emit("INFO", "config.enabled", f"ZATCA_DAEMON_ENABLED={safe_nonsecret(enabled_raw)} (not gating --nats-only direct NATS check)")
 elif daemon_enabled:
     emit("PASS", "config.enabled", f"ZATCA_DAEMON_ENABLED={safe_nonsecret(enabled_raw)}")
 else:
@@ -727,6 +790,8 @@ else:
 # 4. Required settings checked together
 if db_only:
     required_keys = ["ZATCA_DB_USER", "ZATCA_DB_PASSWORD"]
+elif nats_only:
+    required_keys = ["NATS_USER", "NATS_PASSWORD"]
 else:
     required_keys = [
         "ZATCA_DAEMON_IMAGE",
@@ -741,6 +806,8 @@ missing_required = [k for k in required_keys if not env_get(k, "")]
 if not missing_required:
     if db_only:
         emit("PASS", "config.required", "required ZATCA database settings (ZATCA_DB_USER, ZATCA_DB_PASSWORD) are populated")
+    elif nats_only:
+        emit("PASS", "config.required", "required NATS authentication settings (NATS_USER, NATS_PASSWORD) are populated")
     else:
         emit("PASS", "config.required", "all 7 required daemon settings are populated")
 else:
@@ -753,47 +820,48 @@ else:
     )
 
 # 5. Optional account pairs & same-user password alignment inside selected config
-admin_user = env_get("ZATCA_ADMIN_DB_USER", "")
-admin_pass = env_get("ZATCA_ADMIN_DB_PASSWORD", "")
-if bool(admin_user) != bool(admin_pass):
-    emit(
-        "FAIL",
-        "config.optional.admin_db",
-        "ZATCA_ADMIN_DB_USER and ZATCA_ADMIN_DB_PASSWORD must be configured together",
-        "1",
-        f"Set both ZATCA_ADMIN_DB_USER and ZATCA_ADMIN_DB_PASSWORD in {cfg_path}, or unset both",
-    )
-elif admin_user:
-    emit("PASS", "config.optional.admin_db", f"onboarding DB account configured (user={safe_nonsecret(admin_user)})")
-else:
-    emit("INFO", "config.optional.admin_db", "optional onboarding DB account (ZATCA_ADMIN_DB_*) not configured")
-
 z_user = env_get("ZATCA_DB_USER", "")
 z_pass = env_get("ZATCA_DB_PASSWORD", "")
-if z_user and admin_user and z_user == admin_user and z_pass and admin_pass and z_pass != admin_pass:
-    emit(
-        "WARN",
-        "config.db_password_mismatch",
-        f"ZATCA_DB_USER and ZATCA_ADMIN_DB_USER are both '{safe_nonsecret(z_user)}', but ZATCA_DB_PASSWORD differs from ZATCA_ADMIN_DB_PASSWORD (values withheld)",
-        "0",
-        f"Align ZATCA_DB_PASSWORD and ZATCA_ADMIN_DB_PASSWORD for shared MySQL user '{safe_nonsecret(z_user)}' in {cfg_path}",
-    )
-for u_key, p_key in (
-    ("MYSQL_ADMIN_USER", "MYSQL_ADMIN_PASSWORD"),
-    ("MYSQL_ROOT_USER", "MYSQL_ROOT_PASSWORD"),
-):
-    c_u = env_get(u_key, "")
-    c_p = env_get(p_key, "")
-    if z_user and c_u and z_user == c_u and z_pass and c_p and z_pass != c_p:
+if not nats_only:
+    admin_user = env_get("ZATCA_ADMIN_DB_USER", "")
+    admin_pass = env_get("ZATCA_ADMIN_DB_PASSWORD", "")
+    if bool(admin_user) != bool(admin_pass):
+        emit(
+            "FAIL",
+            "config.optional.admin_db",
+            "ZATCA_ADMIN_DB_USER and ZATCA_ADMIN_DB_PASSWORD must be configured together",
+            "1",
+            f"Set both ZATCA_ADMIN_DB_USER and ZATCA_ADMIN_DB_PASSWORD in {cfg_path}, or unset both",
+        )
+    elif admin_user:
+        emit("PASS", "config.optional.admin_db", f"onboarding DB account configured (user={safe_nonsecret(admin_user)})")
+    else:
+        emit("INFO", "config.optional.admin_db", "optional onboarding DB account (ZATCA_ADMIN_DB_*) not configured")
+
+    if z_user and admin_user and z_user == admin_user and z_pass and admin_pass and z_pass != admin_pass:
         emit(
             "WARN",
             "config.db_password_mismatch",
-            f"ZATCA_DB_USER matches {u_key} ('{safe_nonsecret(z_user)}') in selected config, but ZATCA_DB_PASSWORD differs from {p_key} (values withheld)",
+            f"ZATCA_DB_USER and ZATCA_ADMIN_DB_USER are both '{safe_nonsecret(z_user)}', but ZATCA_DB_PASSWORD differs from ZATCA_ADMIN_DB_PASSWORD (values withheld)",
             "0",
-            f"Align ZATCA_DB_PASSWORD with {p_key} for shared MySQL user '{safe_nonsecret(z_user)}' in {cfg_path}",
+            f"Align ZATCA_DB_PASSWORD and ZATCA_ADMIN_DB_PASSWORD for shared MySQL user '{safe_nonsecret(z_user)}' in {cfg_path}",
         )
+    for u_key, p_key in (
+        ("MYSQL_ADMIN_USER", "MYSQL_ADMIN_PASSWORD"),
+        ("MYSQL_ROOT_USER", "MYSQL_ROOT_PASSWORD"),
+    ):
+        c_u = env_get(u_key, "")
+        c_p = env_get(p_key, "")
+        if z_user and c_u and z_user == c_u and z_pass and c_p and z_pass != c_p:
+            emit(
+                "WARN",
+                "config.db_password_mismatch",
+                f"ZATCA_DB_USER matches {u_key} ('{safe_nonsecret(z_user)}') in selected config, but ZATCA_DB_PASSWORD differs from {p_key} (values withheld)",
+                "0",
+                f"Align ZATCA_DB_PASSWORD with {p_key} for shared MySQL user '{safe_nonsecret(z_user)}' in {cfg_path}",
+            )
 
-if not db_only:
+if not db_only and not nats_only:
     smtp_user = env_get("ZATCA_SMTP_USER", "")
     smtp_pass = env_get("ZATCA_SMTP_PASSWORD", "")
     if bool(smtp_user) != bool(smtp_pass):
@@ -889,13 +957,22 @@ if not db_only:
             )
 
 # 8. Numeric ports & thresholds (never print invalid raw values)
-port_specs = [("MYSQL_PORT", "3306", True)] if db_only else [
-    ("MYSQL_PORT", "3306", True),
-    ("ZATCA_NATS_PORT", "4222", True),
-    ("ZATCA_NATS_MONITOR_PORT", "8222", True),
-    ("ZATCA_SMTP_PORT", "25", False),
-    ("DOKKU_PORT", "8080", False),
-]
+if db_only:
+    port_specs = [("MYSQL_PORT", "3306", True)]
+elif nats_only:
+    port_specs = (
+        [("ZATCA_NATS_PORT", "4222", True)]
+        if daemon_enabled
+        else [("NATS_PORT", "4222", True), ("ZATCA_NATS_PORT", "4222", False)]
+    )
+else:
+    port_specs = [
+        ("MYSQL_PORT", "3306", True),
+        ("ZATCA_NATS_PORT", "4222", True),
+        ("ZATCA_NATS_MONITOR_PORT", "8222", True),
+        ("ZATCA_SMTP_PORT", "25", False),
+        ("DOKKU_PORT", "8080", False),
+    ]
 port_errors = []
 resolved_ports = {}
 for key, default_val, required_valid in port_specs:
@@ -911,12 +988,15 @@ for key, default_val, required_valid in port_specs:
                 "FAIL",
                 f"config.port.{key}",
                 f"{key} is not a valid TCP port (expected integer 1-65535)",
-                "0",
+                "1" if (nats_only and required_valid) else "0",
                 f"Set {key} in {cfg_path} to a valid integer TCP port between 1 and 65535",
             )
 if not port_errors:
     if db_only:
         emit("PASS", "config.ports", f"configured MySQL TCP port is valid (mysql={resolved_ports['MYSQL_PORT']})")
+    elif nats_only:
+        active_nats_port = resolved_ports.get("ZATCA_NATS_PORT") if daemon_enabled else resolved_ports.get("NATS_PORT")
+        emit("PASS", "config.ports", f"configured NATS TCP port is valid (nats={active_nats_port})")
     else:
         emit(
             "PASS",
@@ -924,7 +1004,7 @@ if not port_errors:
             f"all configured TCP ports are valid (mysql={resolved_ports['MYSQL_PORT']} nats={resolved_ports['ZATCA_NATS_PORT']} monitor={resolved_ports['ZATCA_NATS_MONITOR_PORT']})",
         )
 
-if not db_only:
+if not db_only and not nats_only:
     for key, default_val, allow_zero in (
         ("ZATCA_MAX_PENDING", "1000", False),
         ("ZATCA_MAX_ACK_PENDING", "100", True),
@@ -941,9 +1021,14 @@ if not db_only:
                 f"Set {key} in {cfg_path} to a valid {'non-negative' if allow_zero else 'positive'} integer",
             )
 
-    # 9. NATS_URL consistency with ZATCA_NATS_PORT
+if not db_only:
+    # 9. NATS_URL consistency with ZATCA_NATS_PORT / NATS_PORT
     nats_url = env_get("NATS_URL", "")
-    nats_port = resolved_ports.get("ZATCA_NATS_PORT") or 4222
+    nats_port = (
+        (resolved_ports.get("ZATCA_NATS_PORT") or 4222)
+        if daemon_enabled
+        else (resolved_ports.get("NATS_PORT") or resolved_ports.get("ZATCA_NATS_PORT") or 4222)
+    )
     if not nats_url:
         emit("INFO", "config.nats_url", f"NATS_URL is empty; backend apps will derive nats://host.docker.internal:{nats_port}")
     else:
@@ -989,7 +1074,10 @@ if not db_only:
                     f"Align NATS_URL port with ZATCA_NATS_PORT={nats_port} in {cfg_path} (or leave NATS_URL empty)",
                 )
             else:
-                emit("PASS", "config.nats_url", f"NATS_URL is valid and matches ZATCA_NATS_PORT={nats_port} ({safe_nonsecret(nats_url)})")
+                if daemon_enabled:
+                    emit("PASS", "config.nats_url", f"NATS_URL is valid and matches ZATCA_NATS_PORT={nats_port} ({safe_nonsecret(nats_url)})")
+                else:
+                    emit("PASS", "config.nats_url", f"NATS_URL is valid ({safe_nonsecret(nats_url)})")
 
 # 9b. Tenant DB prefix scoping (TENANT_DB_PREFIX / TENANT_NAME_PREFIX)
 raw_db_prefix = env_get("TENANT_DB_PREFIX", "").strip()
@@ -1042,6 +1130,7 @@ if not prefix_error:
             f"Align TENANT_DB_PREFIX with TENANT_NAME_PREFIX (or unset TENANT_DB_PREFIX to derive {safe_nonsecret(derived_db_prefix)}) in {cfg_path}",
         )
     elif raw_db_prefix:
+        emit("META", "effective_tenant_db_prefix", raw_db_prefix)
         src_note = (
             f"explicit TENANT_DB_PREFIX (matches TENANT_NAME_PREFIX={safe_nonsecret(raw_name_prefix)})"
             if derived_db_prefix
@@ -1053,6 +1142,7 @@ if not prefix_error:
             f"ZATCA daemon tenant DB scope active: prefix={safe_nonsecret(raw_db_prefix)} ({src_note})",
         )
     elif derived_db_prefix:
+        emit("META", "effective_tenant_db_prefix", derived_db_prefix)
         emit(
             "PASS",
             "config.tenant_scope",
@@ -1247,6 +1337,11 @@ PY
     while IFS=$'\t' read -r kind check msg blocking step; do
         [ -n "$kind" ] || continue
         case "$kind" in
+            META)
+                if [ "$check" = "effective_tenant_db_prefix" ]; then
+                    EFFECTIVE_TENANT_DB_PREFIX="$msg"
+                fi
+                ;;
             PASS) emit_pass "$check" "$msg" ;;
             INFO) emit_info "$check" "$msg" ;;
             WARN) emit_warn "$check" "$msg" ;;
@@ -1261,40 +1356,68 @@ PY
     done <<< "$stage1_output"
 else
     # Pure-Bash fallback if python3 is unavailable
-    if [ "$DAEMON_ENABLED" = true ]; then
-        emit_pass "config.enabled" "ZATCA_DAEMON_ENABLED is enabled"
+    if [ "$DB_ONLY" = true ]; then
+        emit_info "config.enabled" "ZATCA_DAEMON_ENABLED=$(safe_display_value "${ZATCA_DAEMON_ENABLED:-}") (not gating --db-only host MySQL check)"
+        missing_bash=()
+        for required_setting in ZATCA_DB_USER ZATCA_DB_PASSWORD; do
+            [ -n "${!required_setting:-}" ] || missing_bash+=("$required_setting")
+        done
+        if [ "${#missing_bash[@]}" -eq 0 ]; then
+            emit_pass "config.required" "required ZATCA database settings (ZATCA_DB_USER, ZATCA_DB_PASSWORD) are populated"
+        else
+            mark_failure "FAIL" "config.required" "missing required settings: ${missing_bash[*]}"
+            CONFIG_BLOCKED=true
+        fi
+    elif [ "$NATS_ONLY" = true ]; then
+        emit_info "config.enabled" "ZATCA_DAEMON_ENABLED=$(safe_display_value "${ZATCA_DAEMON_ENABLED:-}") (not gating --nats-only direct NATS check)"
+        missing_bash=()
+        for required_setting in NATS_USER NATS_PASSWORD; do
+            [ -n "${!required_setting:-}" ] || missing_bash+=("$required_setting")
+        done
+        if [ "${#missing_bash[@]}" -eq 0 ]; then
+            emit_pass "config.required" "required NATS authentication settings (NATS_USER, NATS_PASSWORD) are populated"
+        else
+            mark_failure "FAIL" "config.required" "missing required settings: ${missing_bash[*]}"
+            CONFIG_BLOCKED=true
+        fi
     else
-        mark_failure "FAIL" "config.enabled" "ZATCA_DAEMON_ENABLED must be enabled"
-        CONFIG_BLOCKED=true
-    fi
-    missing_bash=()
-    for required_setting in \
-        ZATCA_DAEMON_IMAGE \
-        ZATCA_DB_USER \
-        ZATCA_DB_PASSWORD \
-        ZATCA_ENCRYPT_KEY \
-        ZATCA_MONITOR_PASSWORD \
-        NATS_USER \
-        NATS_PASSWORD; do
-        [ -n "${!required_setting:-}" ] || missing_bash+=("$required_setting")
-    done
-    if [ "${#missing_bash[@]}" -eq 0 ]; then
-        emit_pass "config.required" "all 7 required daemon settings are populated"
-    else
-        mark_failure "FAIL" "config.required" "missing required settings: ${missing_bash[*]}"
-        CONFIG_BLOCKED=true
-    fi
-    if { [ -n "${ZATCA_ADMIN_DB_USER:-}" ] && [ -z "${ZATCA_ADMIN_DB_PASSWORD:-}" ]; } ||
-        { [ -z "${ZATCA_ADMIN_DB_USER:-}" ] && [ -n "${ZATCA_ADMIN_DB_PASSWORD:-}" ]; }; then
-        mark_failure "FAIL" "config.optional.admin_db" "ZATCA_ADMIN_DB_USER and ZATCA_ADMIN_DB_PASSWORD must be configured together"
-        CONFIG_BLOCKED=true
+        if [ "$DAEMON_ENABLED" = true ]; then
+            emit_pass "config.enabled" "ZATCA_DAEMON_ENABLED is enabled"
+        else
+            mark_failure "FAIL" "config.enabled" "ZATCA_DAEMON_ENABLED must be enabled"
+            CONFIG_BLOCKED=true
+        fi
+        missing_bash=()
+        for required_setting in \
+            ZATCA_DAEMON_IMAGE \
+            ZATCA_DB_USER \
+            ZATCA_DB_PASSWORD \
+            ZATCA_ENCRYPT_KEY \
+            ZATCA_MONITOR_PASSWORD \
+            NATS_USER \
+            NATS_PASSWORD; do
+            [ -n "${!required_setting:-}" ] || missing_bash+=("$required_setting")
+        done
+        if [ "${#missing_bash[@]}" -eq 0 ]; then
+            emit_pass "config.required" "all 7 required daemon settings are populated"
+        else
+            mark_failure "FAIL" "config.required" "missing required settings: ${missing_bash[*]}"
+            CONFIG_BLOCKED=true
+        fi
+        if { [ -n "${ZATCA_ADMIN_DB_USER:-}" ] && [ -z "${ZATCA_ADMIN_DB_PASSWORD:-}" ]; } ||
+            { [ -z "${ZATCA_ADMIN_DB_USER:-}" ] && [ -n "${ZATCA_ADMIN_DB_PASSWORD:-}" ]; }; then
+            mark_failure "FAIL" "config.optional.admin_db" "ZATCA_ADMIN_DB_USER and ZATCA_ADMIN_DB_PASSWORD must be configured together"
+            CONFIG_BLOCKED=true
+        fi
     fi
 fi
 
-# Run setup-zatca-daemon.sh --validate-only when enabled (skipped in --db-only mode)
+# Run setup-zatca-daemon.sh --validate-only when enabled (skipped in --db-only and --nats-only modes)
 SETUP_VALIDATION_OK=false
 if [ "$DB_ONLY" = true ]; then
     emit_info "config.validation" "skipped setup-zatca-daemon.sh --validate-only (--db-only mode)"
+elif [ "$NATS_ONLY" = true ]; then
+    emit_info "config.validation" "skipped setup-zatca-daemon.sh --validate-only (--nats-only mode)"
 elif [ ! -f "$SETUP_SCRIPT" ]; then
     mark_failure "FAIL" "config.validation" "daemon configuration validator (${SETUP_SCRIPT}) is unavailable"
     CONFIG_BLOCKED=true
@@ -1332,6 +1455,8 @@ emit_stage "Stage 2/6: Host Tooling, Directories & Port Conflicts"
 
 if [ "$DB_ONLY" = true ]; then
     emit_info "host.docker" "skipped Docker check (--db-only mode runs direct host-Bash MySQL probes without Docker)"
+elif [ "$NATS_ONLY" = true ]; then
+    emit_info "host.docker" "skipped Docker check (--nats-only mode runs direct host-to-NATS protocol probes without Docker)"
 elif [ "$HAS_DOCKER" = true ]; then
     emit_pass "host.docker" "Docker CLI is available"
 else
@@ -1341,12 +1466,17 @@ fi
 
 if [ "$HAS_PYTHON" = true ]; then
     emit_pass "host.python3" "Python 3 is available"
+elif [ "$NATS_ONLY" = true ]; then
+    mark_failure "NOT VERIFIED" "python3" "Python 3 is unavailable (required for --nats-only direct NATS wire-protocol verification)"
+    add_next_step "Install python3 on this host to enable direct NATS connection verification"
 else
     mark_failure "NOT VERIFIED" "python3" "Python 3 is unavailable"
     add_next_step "Install python3 on this host so structured verification checks can run"
 fi
 
-if [ "$HAS_MYSQL_CLIENT" = true ]; then
+if [ "$NATS_ONLY" = true ]; then
+    emit_info "host.mysql" "skipped host mysql CLI check (--nats-only mode)"
+elif [ "$HAS_MYSQL_CLIENT" = true ]; then
     emit_pass "host.mysql" "host mysql CLI is available for direct non-Docker database verification"
 elif [ "$DB_ONLY" = true ]; then
     mark_failure "NOT VERIFIED" "host.mysql" "host mysql CLI is not installed (required for --db-only direct host-Bash MySQL verification)"
@@ -1357,6 +1487,8 @@ fi
 
 if [ "$DB_ONLY" = true ]; then
     emit_info "host.curl" "skipped curl/directory/NATS port checks (--db-only mode)"
+elif [ "$NATS_ONLY" = true ]; then
+    emit_info "host.curl" "skipped curl/directory/NATS container checks (--nats-only mode)"
 else
     if [ "$HAS_CURL" = true ]; then
         emit_pass "host.curl" "curl is available"
@@ -1393,13 +1525,13 @@ else
 fi
 
 RUNNING_CONTAINER_NAMES=""
-if [ "$DB_ONLY" != true ] && [ "$HAS_DOCKER" = true ]; then
+if [ "$DB_ONLY" != true ] && [ "$NATS_ONLY" != true ] && [ "$HAS_DOCKER" = true ]; then
     RUNNING_CONTAINER_NAMES="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
 fi
 
 LEGACY_NATS_CONTAINER="${NATS_CONTAINER_NAME:-nats}"
 CONFIGURED_NATS_PORT="${ZATCA_NATS_PORT:-4222}"
-if [ "$DB_ONLY" != true ] && [ "$HAS_DOCKER" = true ] && [ -n "$RUNNING_CONTAINER_NAMES" ] &&
+if [ "$DB_ONLY" != true ] && [ "$NATS_ONLY" != true ] && [ "$HAS_DOCKER" = true ] && [ -n "$RUNNING_CONTAINER_NAMES" ] &&
     printf '%s\n' "$RUNNING_CONTAINER_NAMES" | grep -qxF "$LEGACY_NATS_CONTAINER"; then
     legacy_port="$(docker port "$LEGACY_NATS_CONTAINER" 4222/tcp 2>/dev/null | awk -F: 'NR == 1 {print $NF; exit}' || true)"
     if [ -n "$legacy_port" ] && [ "$legacy_port" = "$CONFIGURED_NATS_PORT" ]; then
@@ -1409,7 +1541,7 @@ if [ "$DB_ONLY" != true ] && [ "$HAS_DOCKER" = true ] && [ -n "$RUNNING_CONTAINE
     else
         emit_info "host.nats_port_conflict" "legacy NATS container '${LEGACY_NATS_CONTAINER}' is running on a different port (${legacy_port:-none})"
     fi
-elif [ "$DB_ONLY" != true ] && [ "$HAS_DOCKER" = true ]; then
+elif [ "$DB_ONLY" != true ] && [ "$NATS_ONLY" != true ] && [ "$HAS_DOCKER" = true ]; then
     emit_pass "host.nats_port_conflict" "no running legacy standalone NATS container ('${LEGACY_NATS_CONTAINER}') conflicts with ZATCA_NATS_PORT"
 fi
 
@@ -1435,6 +1567,8 @@ RECREATE_REASONS=()
 
 if [ "$DB_ONLY" = true ]; then
     emit_info "compose.resolved" "skipped Docker Compose, container, image, and parity checks (--db-only mode)"
+elif [ "$NATS_ONLY" = true ]; then
+    emit_info "compose.resolved" "skipped Docker Compose, container, image, and parity checks (--nats-only mode)"
 elif [ "$DAEMON_ENABLED" != true ]; then
     emit_info "compose.resolved" "skipped daemon Compose, container, image, and parity checks because ZATCA_DAEMON_ENABLED is disabled"
 else
@@ -2025,7 +2159,9 @@ fi
 emit_stage "Stage 4/6: Database Target & Live MySQL Verification"
 
 database_target_output=$'unavailable\tunavailable\tunavailable\tunavailable\tunavailable\tunavailable'
-if [ "$DB_ONLY" = true ]; then
+if [ "$NATS_ONLY" = true ]; then
+    emit_info "database.verify" "skipped database target, Docker zatca-check, and direct host-Bash MySQL probes (--nats-only mode)"
+elif [ "$DB_ONLY" = true ]; then
     raw_db_host="${MYSQL_HOST:-host.docker.internal}"
     raw_db_port="${MYSQL_PORT:-3306}"
     db_only_class="custom_host_redacted"
@@ -2145,11 +2281,13 @@ if [ "$database_target_class" = "unavailable" ]; then
     database_target_port="unavailable"
 fi
 
-emit_info "database.target" "class=${database_target_class} port=${database_target_port}"
-emit_info "database.target.details" \
-    "user=${database_target_user} host=${database_target_host} port=${database_target_port} master_db=${database_target_master} admin_user=${database_target_admin} container_ips=${CONTAINER_IPS_DISPLAY}"
+if [ "$NATS_ONLY" != true ]; then
+    emit_info "database.target" "class=${database_target_class} port=${database_target_port}"
+    emit_info "database.target.details" \
+        "user=${database_target_user} host=${database_target_host} port=${database_target_port} master_db=${database_target_master} admin_user=${database_target_admin} container_ips=${CONTAINER_IPS_DISPLAY}"
+fi
 
-if [ "$DB_ONLY" != true ] && [ "$database_target_class" = "container_loopback" ]; then
+if [ "$DB_ONLY" != true ] && [ "$NATS_ONLY" != true ] && [ "$database_target_class" = "container_loopback" ]; then
     emit_warn "database.target.loopback" \
         "DB_HOST resolves to container loopback inside zatca-daemon; unless MySQL shares the container network namespace, set MYSQL_HOST=host.docker.internal"
     add_next_step "Set MYSQL_HOST=host.docker.internal in ${CONFIG_FILE} (containers cannot reach host MySQL via 127.0.0.1/localhost), then recreate zatca-daemon"
@@ -2161,7 +2299,9 @@ database_probe_started=false
 DOCKER_DB_CHECK_PASSED=false
 DOCKER_DB_RUNTIME_1045=false
 DOCKER_DB_FAILED=false
-if [ "$DB_ONLY" = true ]; then
+if [ "$NATS_ONLY" = true ]; then
+    :
+elif [ "$DB_ONLY" = true ]; then
     emit_info "database.report" "skipped Docker zatca-check (--db-only mode runs direct host-Bash MySQL probes instead)"
 elif [ "$DAEMON_ENABLED" != true ]; then
     emit_info "database.report" "skipped one-shot --verify-db probe because ZATCA_DAEMON_ENABLED is disabled"
@@ -2525,7 +2665,9 @@ host_mysql_query() {
 }
 
 run_host_mysql_probes=true
-if [ "$DB_ONLY" != true ] && [ "$DAEMON_ENABLED" != true ]; then
+if [ "$NATS_ONLY" = true ]; then
+    run_host_mysql_probes=false
+elif [ "$DB_ONLY" != true ] && [ "$DAEMON_ENABLED" != true ]; then
     emit_info "database.host" "skipped direct host-Bash MySQL probe because ZATCA_DAEMON_ENABLED is disabled"
     run_host_mysql_probes=false
 elif [ "$DB_ONLY" != true ] && [ "$CONFIG_BLOCKED" = true ]; then
@@ -3062,15 +3204,749 @@ PY
 fi
 
 # =============================================================================
-# Stage 5: Live Daemon Health, Readiness (/healthz), JetStream (/jsz) & Logs
+# Stage 5: Direct NATS Connection, Daemon Health, Readiness (/healthz), JetStream (/jsz) & Logs
 # =============================================================================
-emit_stage "Stage 5/6: Live Daemon Health, Readiness & JetStream"
+emit_stage "Stage 5/6: Direct NATS Connection, Daemon Health, Readiness & JetStream"
 
+# -----------------------------------------------------------------------------
+# Stage 5A: Direct NATS Wire-Protocol Probe Engine (stdlib Python 3, zero deps)
+# -----------------------------------------------------------------------------
+resolve_direct_nats_target() {
+    local raw_url="${NATS_URL:-}"
+    local default_port="${ZATCA_NATS_PORT:-4222}"
+    if [ "$DAEMON_ENABLED" != true ] && [ -n "${NATS_PORT:-}" ]; then
+        default_port="${NATS_PORT}"
+    fi
+
+    local scheme="nats"
+    local configured_host="127.0.0.1"
+    local port="$default_port"
+    local target_class="loopback"
+    local configured_url_display=""
+
+    if [ -n "$raw_url" ]; then
+        if [[ "$raw_url" == tls://* ]]; then
+            scheme="tls"
+            configured_url_display="$raw_url"
+        elif [[ "$raw_url" == nats://* ]]; then
+            scheme="nats"
+            configured_url_display="$raw_url"
+        else
+            printf 'INVALID\t\t\t\t\t\n'
+            return 0
+        fi
+        local hostport="${raw_url#*://}"
+        hostport="${hostport%%/*}"
+        if [[ "$hostport" == *"@"* ]] || [[ "$hostport" == *","* ]] || [[ "$hostport" =~ [[:space:]] ]]; then
+            printf 'INVALID\t\t\t\t\t\n'
+            return 0
+        fi
+        if [[ "$hostport" == "["*"]"* ]]; then
+            configured_host="${hostport#\[}"
+            configured_host="${configured_host%%\]*}"
+            local rest="${hostport#*\]}"
+            if [[ "$rest" == :* ]]; then
+                port="${rest#:}"
+            else
+                port="4222"
+            fi
+        elif [[ "$hostport" == *:* ]]; then
+            configured_host="${hostport%:*}"
+            port="${hostport##*:}"
+        else
+            configured_host="$hostport"
+            port="4222"
+        fi
+        if [ -z "$configured_host" ] || ! is_valid_port "$port"; then
+            printf 'INVALID\t\t\t\t\t\n'
+            return 0
+        fi
+    else
+        if ! is_valid_port "$port"; then
+            printf 'INVALID\t\t\t\t\t\n'
+            return 0
+        fi
+        configured_url_display="nats://127.0.0.1:${port}"
+    fi
+
+    local tcp_host="$configured_host"
+    case "${configured_host,,}" in
+        host.docker.internal)
+            tcp_host="127.0.0.1"
+            target_class="host_gateway"
+            ;;
+        ""|localhost|127.0.0.1|::1)
+            tcp_host="127.0.0.1"
+            target_class="loopback"
+            ;;
+        *)
+            target_class="custom_host"
+            ;;
+    esac
+
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$scheme" "$tcp_host" "$port" "$configured_host" "$target_class" "$configured_url_display"
+}
+
+run_direct_nats_probe() {
+    local mode="$1"
+    local scheme="$2"
+    local tcp_host="$3"
+    local port="$4"
+    local tls_server_name="$5"
+    local timeout_sec="$6"
+    local check_js="$7"
+    local shadowed_file="$8"
+    local tenant_dbs_csv="$9"
+
+    NATS_PROBE_USER="${NATS_USER:-}" \
+    NATS_PROBE_PASS="${NATS_PASSWORD:-}" \
+    NATS_PROBE_CA_FILE="${NATS_TLS_CA_FILE:-}" \
+    python3 - "$mode" "$scheme" "$tcp_host" "$port" "$tls_server_name" "$timeout_sec" "$check_js" "$shadowed_file" "$tenant_dbs_csv" "${SECRETS_FILE:-}" <<'PY'
+import json
+import os
+import re
+import secrets as py_secrets
+import socket
+import ssl
+import sys
+import time
+
+(
+    mode,
+    scheme,
+    tcp_host,
+    port_str,
+    tls_server_name,
+    timeout_str,
+    check_js_str,
+    shadowed_path,
+    tenant_dbs_csv,
+    secrets_path,
+) = sys.argv[1:11]
+
+port = int(port_str)
+timeout_sec = float(timeout_str)
+check_js = check_js_str == "1"
+user = os.environ.get("NATS_PROBE_USER", "")
+password = os.environ.get("NATS_PROBE_PASS", "")
+ca_file = os.environ.get("NATS_PROBE_CA_FILE", "").strip()
+tenant_dbs = [d.strip() for d in tenant_dbs_csv.split(",") if d.strip()]
+
+secret_vals = []
+if secrets_path and os.path.isfile(secrets_path):
+    try:
+        with open(secrets_path, "r", encoding="utf-8", errors="replace") as fh:
+            secret_vals = [line.rstrip("\n") for line in fh if len(line.rstrip("\n")) >= 4]
+    except OSError:
+        secret_vals = []
+if len(password) >= 4 and password not in secret_vals:
+    secret_vals.append(password)
+secret_vals.sort(key=len, reverse=True)
+
+
+def redact(text):
+    if not isinstance(text, str):
+        text = str(text)
+    for sec in secret_vals:
+        if sec and sec in text:
+            text = text.replace(sec, "[REDACTED]")
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^:@/\s]+):([^@/\s]+)@", r"\1[REDACTED]@", text)
+    text = re.sub(
+        r'(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|pass|pwd|secret|token|authorization))\s*([:=])\s*("[^"]*"|\'[^\']*\'|[^\s,;}\]]+)',
+        lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]",
+        text,
+    )
+    text = text.replace("\t", " ").strip()
+    return text[:240]
+
+
+def emit(*cols):
+    cleaned = [str(c).replace("\t", " ").replace("\r", "").replace("\n", " ") for c in cols]
+    print("\t".join(cleaned))
+
+
+class NatsError(Exception):
+    def __init__(self, code, detail):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+
+class NatsWireClient:
+    def __init__(self, host, port_num, scheme_name, sni_host, timeout_s, ca_path=""):
+        self.host = host
+        self.port = port_num
+        self.scheme = scheme_name
+        self.sni_host = sni_host or host
+        self.timeout = timeout_s
+        self.ca_path = ca_path
+        self.sock = None
+        self._buf = bytearray()
+        self.info = {}
+        self.tls_active = False
+        self.rtt_ms = 0
+        self._sid = 0
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def _recv_more(self, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise NatsError("timeout", f"timed out after {self.timeout:g}s waiting for NATS response")
+        self.sock.settimeout(remaining)
+        try:
+            chunk = self.sock.recv(4096)
+        except socket.timeout:
+            raise NatsError("timeout", f"timed out after {self.timeout:g}s waiting for NATS response")
+        except ssl.SSLError as exc:
+            raise NatsError("tls_error", f"TLS read failed: {redact(str(exc))}")
+        except OSError as exc:
+            raise NatsError("tcp_error", f"socket read failed: {redact(str(exc))}")
+        if not chunk:
+            raise NatsError("connection_closed", "NATS server closed the connection unexpectedly")
+        self._buf.extend(chunk)
+
+    def _read_line(self, deadline):
+        while True:
+            idx = self._buf.find(b"\r\n")
+            if idx >= 0:
+                line = bytes(self._buf[:idx])
+                del self._buf[: idx + 2]
+                return line
+            lf_idx = self._buf.find(b"\n")
+            if lf_idx >= 0:
+                line = bytes(self._buf[:lf_idx])
+                del self._buf[: lf_idx + 1]
+                return line
+            if len(self._buf) > 65536:
+                raise NatsError("protocol_error", "port returned an oversized non-NATS banner")
+            self._recv_more(deadline)
+
+    def _read_exact(self, n, deadline):
+        while len(self._buf) < n:
+            self._recv_more(deadline)
+        data = bytes(self._buf[:n])
+        del self._buf[:n]
+        return data
+
+    def _send(self, payload):
+        try:
+            self.sock.sendall(payload)
+        except socket.timeout:
+            raise NatsError("timeout", f"timed out after {self.timeout:g}s sending to NATS")
+        except ssl.SSLError as exc:
+            raise NatsError("tls_error", f"TLS write failed: {redact(str(exc))}")
+        except OSError as exc:
+            raise NatsError("tcp_error", f"socket write failed: {redact(str(exc))}")
+
+    def _classify_server_err(self, raw_msg):
+        clean = redact(raw_msg.strip().strip("'\""))
+        lower = clean.lower()
+        if "authorization violation" in lower or "authentication" in lower or "user" in lower and "password" in lower:
+            return NatsError("auth_failed", clean or "Authorization Violation")
+        if "permissions violation" in lower:
+            return NatsError("permission_denied", clean or "Permissions Violation")
+        if "secure connection" in lower or "tls" in lower:
+            return NatsError("tls_required", clean or "TLS Required")
+        return NatsError("nats_error", clean or "NATS server returned -ERR")
+
+    def _read_op(self, deadline):
+        while True:
+            raw_line = self._read_line(deadline)
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            parts = text.split()
+            op = parts[0].upper()
+            if op == "PING":
+                self._send(b"PONG\r\n")
+                continue
+            if op == "PONG":
+                return ("PONG", None)
+            if op == "+OK":
+                return ("+OK", None)
+            if op == "-ERR":
+                rest = text[4:].strip()
+                return ("-ERR", rest)
+            if op == "INFO":
+                return ("INFO", text[4:].strip())
+            if op == "MSG":
+                # MSG <subject> <sid> [reply-to] <#bytes>
+                if len(parts) not in (4, 5):
+                    raise NatsError("protocol_error", "malformed MSG frame from NATS server")
+                subject = parts[1]
+                sid = parts[2]
+                reply_to = parts[3] if len(parts) == 5 else ""
+                try:
+                    nbytes = int(parts[-1])
+                except ValueError:
+                    raise NatsError("protocol_error", "invalid MSG byte count from NATS server")
+                if nbytes < 0 or nbytes > 16 * 1024 * 1024:
+                    raise NatsError("protocol_error", "out-of-range MSG byte count from NATS server")
+                body = self._read_exact(nbytes, deadline)
+                crlf = self._read_exact(2, deadline)
+                if crlf != b"\r\n":
+                    raise NatsError("protocol_error", "malformed MSG frame terminator")
+                return ("MSG", subject, sid, reply_to, "", body)
+            if op == "HMSG":
+                # HMSG <subject> <sid> [reply-to] <#hdr-bytes> <#total-bytes>
+                if len(parts) not in (5, 6):
+                    raise NatsError("protocol_error", "malformed HMSG frame from NATS server")
+                subject = parts[1]
+                sid = parts[2]
+                reply_to = parts[3] if len(parts) == 6 else ""
+                try:
+                    hdr_bytes = int(parts[-2])
+                    total_bytes = int(parts[-1])
+                except ValueError:
+                    raise NatsError("protocol_error", "invalid HMSG byte counts from NATS server")
+                if hdr_bytes < 0 or total_bytes < hdr_bytes or total_bytes > 16 * 1024 * 1024:
+                    raise NatsError("protocol_error", "out-of-range HMSG byte counts from NATS server")
+                raw_frame = self._read_exact(total_bytes, deadline)
+                crlf = self._read_exact(2, deadline)
+                if crlf != b"\r\n":
+                    raise NatsError("protocol_error", "malformed HMSG frame terminator")
+                hdr_text = raw_frame[:hdr_bytes].decode("utf-8", errors="replace")
+                body = raw_frame[hdr_bytes:]
+                status_line = hdr_text.splitlines()[0].strip() if hdr_text else ""
+                return ("HMSG", subject, sid, reply_to, status_line, body)
+            raise NatsError("protocol_error", f"unexpected NATS protocol frame ({redact(op)})")
+
+    def connect(self, auth_user, auth_pass):
+        deadline = time.monotonic() + self.timeout
+        try:
+            self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        except socket.gaierror as exc:
+            raise NatsError("dns_failed", f"DNS resolution failed for {redact(self.host)}: {redact(str(exc))}")
+        except ConnectionRefusedError:
+            raise NatsError("connection_refused", f"TCP connection refused at {redact(self.host)}:{self.port}")
+        except socket.timeout:
+            raise NatsError("tcp_timeout", f"TCP connect timed out after {self.timeout:g}s to {redact(self.host)}:{self.port}")
+        except OSError as exc:
+            raise NatsError("tcp_error", f"TCP connect failed to {redact(self.host)}:{self.port}: {redact(str(exc))}")
+
+        raw_banner = self._read_line(deadline).decode("utf-8", errors="replace")
+        if not raw_banner.startswith("INFO "):
+            preview = redact(raw_banner[:40])
+            raise NatsError(
+                "protocol_error",
+                f"port {self.port} did not return a NATS INFO banner (got '{preview}')",
+            )
+        try:
+            info = json.loads(raw_banner[5:].strip())
+            if not isinstance(info, dict):
+                raise ValueError("INFO not dict")
+        except Exception:
+            raise NatsError("protocol_error", "NATS INFO banner contained invalid JSON")
+        self.info = info
+
+        server_tls_required = bool(info.get("tls_required", False))
+        server_tls_available = bool(info.get("tls_available", False))
+        if self.scheme == "nats" and server_tls_required:
+            raise NatsError(
+                "tls_required",
+                "NATS server requires TLS (tls_required=true), but NATS_URL uses plaintext nats://",
+            )
+        if self.scheme == "tls":
+            if not server_tls_required and not server_tls_available:
+                raise NatsError(
+                    "tls_not_supported",
+                    "NATS_URL specifies tls://, but server INFO does not advertise TLS support",
+                )
+            self.sock.settimeout(max(0.1, deadline - time.monotonic()))
+            try:
+                ctx = ssl.create_default_context(cafile=self.ca_path if self.ca_path else None)
+                self.sock = ctx.wrap_socket(self.sock, server_hostname=self.sni_host)
+            except ssl.SSLError as exc:
+                raise NatsError("tls_error", f"TLS handshake failed: {redact(str(exc))}")
+            except socket.timeout:
+                raise NatsError("timeout", "TLS handshake timed out")
+            except OSError as exc:
+                raise NatsError("tls_error", f"TLS setup/wrap failed: {redact(str(exc))}")
+            self.tls_active = True
+
+        connect_obj = {
+            "verbose": False,
+            "pedantic": False,
+            "tls_required": self.tls_active,
+            "lang": "python",
+            "version": "1.0.0",
+            "protocol": 1,
+            "echo": False,
+            "headers": True,
+            "no_responders": True,
+        }
+        if auth_user:
+            connect_obj["user"] = auth_user
+        if auth_pass:
+            connect_obj["pass"] = auth_pass
+
+        t0 = time.monotonic()
+        wire = f"CONNECT {json.dumps(connect_obj, separators=(',', ':'))}\r\nPING\r\n".encode("utf-8")
+        self._send(wire)
+
+        while True:
+            frame = self._read_op(deadline)
+            kind = frame[0]
+            if kind == "PONG":
+                self.rtt_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                return
+            if kind == "-ERR":
+                raise self._classify_server_err(frame[1])
+
+    def request(self, subject, payload_bytes):
+        self._sid += 1
+        sid = str(self._sid)
+        inbox = f"_INBOX.verify.{py_secrets.token_hex(8)}.{sid}"
+        deadline = time.monotonic() + self.timeout
+        cmd = (
+            f"SUB {inbox} {sid}\r\n"
+            f"UNSUB {sid} 1\r\n"
+            f"PUB {subject} {inbox} {len(payload_bytes)}\r\n"
+        ).encode("utf-8") + payload_bytes + b"\r\n"
+        self._send(cmd)
+
+        while True:
+            frame = self._read_op(deadline)
+            kind = frame[0]
+            if kind == "-ERR":
+                raise self._classify_server_err(frame[1])
+            if kind in ("MSG", "HMSG"):
+                _, _subj, frame_sid, _reply, status_line, body = frame
+                if frame_sid != sid:
+                    continue
+                if kind == "HMSG" and re.match(r"^NATS/1\.0\s+503\b", status_line):
+                    return ("no_responders", status_line, body)
+                return ("reply", status_line, body)
+
+
+def probe_onboarding(client, db_name):
+    subject = f"control.zatca.onboard.{db_name}.0"
+    # Side-effect-free validation probe: DecodeOnboardRequest rejects empty
+    # tenant_key/otp and zero branch_id synchronously before DB/Fatoora/alerts.
+    payload = json.dumps(
+        {"db_name": db_name, "tenant_key": "", "branch_id": 0, "otp": ""},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    try:
+        status, status_line, body = client.request(subject, payload)
+    except NatsError as exc:
+        emit("ONBOARD", db_name, "FAIL", exc.code, redact(exc.detail))
+        return
+    if status == "no_responders":
+        emit("ONBOARD", db_name, "NO_RESPONDER", "no_responders", redact(status_line or "NATS/1.0 503"))
+        return
+    try:
+        resp = json.loads(body.decode("utf-8", errors="replace"))
+    except Exception:
+        emit("ONBOARD", db_name, "FAIL", "invalid_response", "responder returned non-JSON payload")
+        return
+    if not isinstance(resp, dict) or not isinstance(resp.get("accepted"), bool):
+        emit("ONBOARD", db_name, "FAIL", "invalid_response", "responder JSON missing boolean 'accepted' field")
+        return
+    if resp["accepted"] is True:
+        emit(
+            "ONBOARD",
+            db_name,
+            "UNEXPECTED_ACCEPT",
+            "unexpected_accept",
+            "empty-payload validation probe was unexpectedly accepted",
+        )
+        return
+    err_msg = redact(str(resp.get("error", "rejected empty probe")))
+    emit("ONBOARD", db_name, "OK", "responder_available", err_msg)
+
+
+client = NatsWireClient(tcp_host, port, scheme, tls_server_name, timeout_sec, ca_file)
+try:
+    client.connect(user, password)
+except NatsError as exc:
+    client.close()
+    emit("CONN", "FAIL", exc.code, redact(exc.detail))
+    if mode == "full" and exc.code == "auth_failed" and shadowed_path and os.path.isfile(shadowed_path):
+        try:
+            candidates = json.load(open(shadowed_path, "r", encoding="utf-8"))
+        except Exception:
+            candidates = []
+        for item in candidates:
+            sh_pass = item.get("value", "")
+            sh_line = item.get("line", "")
+            sh_eff = item.get("effective_line", "")
+            if not sh_pass:
+                continue
+            if len(sh_pass) >= 4 and sh_pass not in secret_vals:
+                secret_vals.append(sh_pass)
+                secret_vals.sort(key=len, reverse=True)
+            sh_client = NatsWireClient(tcp_host, port, scheme, tls_server_name, timeout_sec, ca_file)
+            try:
+                sh_client.connect(user, sh_pass)
+                emit("SHADOW", "OK", str(sh_line), str(sh_eff))
+                break
+            except NatsError as sh_exc:
+                emit("SHADOW", "FAIL", str(sh_line), sh_exc.code)
+            finally:
+                sh_client.close()
+    raise SystemExit(0)
+
+try:
+    ver = redact(str(client.info.get("version", "unknown")))
+    js_adv = "true" if client.info.get("jetstream") is True else "false"
+    auth_req = "true" if client.info.get("auth_required") is True else "false"
+    tls_str = "true" if client.tls_active else "false"
+    emit("CONN", "OK", ver, str(client.rtt_ms), tls_str, js_adv, auth_req)
+
+    if mode == "full" and check_js:
+        if client.info.get("jetstream") is False:
+            emit("JS", "FAIL", "jetstream_disabled", "server INFO reports jetstream=false")
+        else:
+            try:
+                js_status, js_status_line, js_body = client.request("$JS.API.STREAM.INFO.ZATCA", b"")
+                if js_status == "no_responders":
+                    emit(
+                        "JS",
+                        "FAIL",
+                        "jetstream_disabled",
+                        f"$JS.API.STREAM.INFO.ZATCA returned no responders ({redact(js_status_line or '503')})",
+                    )
+                else:
+                    try:
+                        js_doc = json.loads(js_body.decode("utf-8", errors="replace"))
+                    except Exception:
+                        emit("JS", "FAIL", "jetstream_invalid_json", "$JS.API.STREAM.INFO.ZATCA returned invalid JSON")
+                        js_doc = None
+                    if isinstance(js_doc, dict):
+                        js_err = js_doc.get("error")
+                        if isinstance(js_err, dict):
+                            err_code = js_err.get("err_code")
+                            http_code = js_err.get("code")
+                            desc = redact(str(js_err.get("description", "JetStream API error")))
+                            if err_code == 10059 or http_code == 404:
+                                emit("JS", "FAIL", "stream_missing", f"stream ZATCA not found ({desc})")
+                            else:
+                                emit("JS", "FAIL", "jetstream_error", f"code={http_code} err_code={err_code} {desc}")
+                        else:
+                            cfg = js_doc.get("config") if isinstance(js_doc.get("config"), dict) else {}
+                            state = js_doc.get("state") if isinstance(js_doc.get("state"), dict) else {}
+                            stream_name = str(cfg.get("name", ""))
+                            if stream_name and stream_name != "ZATCA":
+                                emit("JS", "FAIL", "stream_mismatch", f"unexpected stream name '{redact(stream_name)}'")
+                            else:
+                                msgs = state.get("messages", 0)
+                                consumers = state.get("consumer_count", 0)
+                                subjects = cfg.get("subjects", [])
+                                subj_disp = ",".join(redact(str(s)) for s in subjects[:6]) if isinstance(subjects, list) else ""
+                                emit("JS", "OK", str(msgs), str(consumers), subj_disp)
+                    elif js_doc is not None:
+                        emit("JS", "FAIL", "jetstream_invalid_json", "$JS.API.STREAM.INFO.ZATCA response is not a JSON object")
+            except NatsError as js_exc:
+                emit("JS", "FAIL", js_exc.code, redact(js_exc.detail))
+
+    for db_name in tenant_dbs:
+        probe_onboarding(client, db_name)
+finally:
+    client.close()
+PY
+}
+
+NATS_CONNECTION_OK=false
+NATS_RESOLVED_SCHEME=""
+NATS_RESOLVED_TCP_HOST=""
+NATS_RESOLVED_PORT=""
+NATS_RESOLVED_CONFIG_HOST=""
+NATS_RESOLVED_CLASS=""
+NATS_RESOLVED_URL_DISPLAY=""
+NATS_PROBE_TIMEOUT="${ZATCA_NATS_VERIFY_TIMEOUT:-5}"
+if ! [[ "$NATS_PROBE_TIMEOUT" =~ ^[0-9]+$ ]] || [ "$NATS_PROBE_TIMEOUT" -lt 1 ] || [ "$NATS_PROBE_TIMEOUT" -gt 30 ]; then
+    NATS_PROBE_TIMEOUT=5
+fi
+
+if [ "$DB_ONLY" = true ]; then
+    emit_info "nats.connection" "skipped direct NATS connection verification (--db-only mode)"
+elif [ "$NATS_ONLY" != true ] && [ "$DAEMON_ENABLED" != true ]; then
+    emit_info "nats.connection" "skipped direct NATS connection verification because ZATCA_DAEMON_ENABLED is disabled"
+elif [ "$HAS_PYTHON" != true ]; then
+    mark_failure "NOT VERIFIED" "nats.connection" "Python 3 is unavailable; cannot run direct NATS wire-protocol verification"
+elif [ "$NATS_ONLY" = true ] && [ "$CONFIG_BLOCKED" = true ]; then
+    mark_failure "NOT VERIFIED" "nats.connection" "skipped direct NATS connection probe because Stage 1 NATS configuration validation failed"
+elif [ "$NATS_ONLY" != true ] && [ "$CONFIG_BLOCKED" = true ]; then
+    emit_info "nats.connection" "skipped direct NATS connection probe because Stage 1 configuration validation failed (use --nats-only to test NATS independently)"
+elif [ -z "${NATS_USER:-}" ] || [ -z "${NATS_PASSWORD:-}" ]; then
+    mark_failure "NOT VERIFIED" "nats.connection" "skipped direct NATS connection probe because NATS_USER or NATS_PASSWORD is missing"
+else
+    nats_target_line="$(resolve_direct_nats_target)"
+    IFS=$'\t' read -r NATS_RESOLVED_SCHEME NATS_RESOLVED_TCP_HOST NATS_RESOLVED_PORT NATS_RESOLVED_CONFIG_HOST NATS_RESOLVED_CLASS NATS_RESOLVED_URL_DISPLAY <<< "$nats_target_line"
+    if [ "$NATS_RESOLVED_SCHEME" = "INVALID" ] || [ -z "$NATS_RESOLVED_TCP_HOST" ] || ! is_valid_port "$NATS_RESOLVED_PORT"; then
+        mark_failure "FAIL" "nats.connection" "cannot resolve a valid direct NATS host/port from NATS_URL / ZATCA_NATS_PORT"
+        add_next_step "Fix NATS_URL or ZATCA_NATS_PORT in ${CONFIG_FILE} so it points to a valid NATS host and TCP port"
+    else
+        emit_info "nats.target" \
+            "mode=direct_nats_tcp class=${NATS_RESOLVED_CLASS} scheme=${NATS_RESOLVED_SCHEME} host=$(safe_display_value "$NATS_RESOLVED_TCP_HOST") port=${NATS_RESOLVED_PORT} configured_host=$(safe_display_value "$NATS_RESOLVED_CONFIG_HOST") user=$(safe_display_value "${NATS_USER:-}")"
+
+        tenant_dbs_csv=""
+        if [ "${#ARG_TENANT_DBS[@]}" -gt 0 ]; then
+            tenant_dbs_csv="$(IFS=,; printf '%s' "${ARG_TENANT_DBS[*]}")"
+        fi
+
+        nats_probe_output="$(
+            run_direct_nats_probe \
+                "full" \
+                "$NATS_RESOLVED_SCHEME" \
+                "$NATS_RESOLVED_TCP_HOST" \
+                "$NATS_RESOLVED_PORT" \
+                "$NATS_RESOLVED_CONFIG_HOST" \
+                "$NATS_PROBE_TIMEOUT" \
+                "1" \
+                "${SHADOWED_NATS_PASSWORDS_FILE:-}" \
+                "$tenant_dbs_csv" 2>/dev/null || true
+        )"
+
+        if [ -z "$nats_probe_output" ]; then
+            mark_failure "NOT VERIFIED" "nats.connection" "direct NATS wire probe produced no output"
+        else
+            while IFS=$'\t' read -r ntag nf1 nf2 nf3 nf4 nf5 nf6; do
+                case "$ntag" in
+                    CONN)
+                        if [ "$nf1" = "OK" ]; then
+                            NATS_CONNECTION_OK=true
+                            emit_pass "nats.connection" \
+                                "direct NATS connection, auth, and PING/PONG succeeded (server=${nf2} rtt=${nf3}ms tls=${nf4} jetstream=${nf5} auth_required=${nf6})"
+                        else
+                            nats_err_code="$nf2"
+                            nats_err_detail="$nf3"
+                            mark_failure "FAIL" "nats.connection" \
+                                "direct NATS connection failed (${nats_err_code}: ${nats_err_detail})"
+                            case "$nats_err_code" in
+                                connection_refused)
+                                    emit_hint "nats.connection" \
+                                        "Nothing accepted TCP connections on ${NATS_RESOLVED_TCP_HOST}:${NATS_RESOLVED_PORT}. Confirm zatca-daemon (embedded NATS) is running and publishing host port ${NATS_RESOLVED_PORT}."
+                                    add_next_step "Start or verify the NATS listener on ${NATS_RESOLVED_TCP_HOST}:${NATS_RESOLVED_PORT} (e.g. bash scripts/setup-zatca-daemon.sh --config ${CONFIG_FILE})"
+                                    ;;
+                                auth_failed)
+                                    emit_hint "nats.connection" \
+                                        "NATS rejected NATS_USER/NATS_PASSWORD from ${CONFIG_FILE}. Verify NATS credentials match the running NATS server / zatca-daemon container."
+                                    add_next_step "Verify NATS_USER and NATS_PASSWORD in ${CONFIG_FILE} match the running NATS server (recreate zatca-daemon if rotated)"
+                                    ;;
+                                tls_required)
+                                    emit_hint "nats.connection" \
+                                        "The NATS server requires TLS, while the configured target used plaintext nats://."
+                                    add_next_step "Update NATS_URL in ${CONFIG_FILE} to use tls:// and ensure TLS certificates are trusted"
+                                    ;;
+                                tls_not_supported|tls_error)
+                                    emit_hint "nats.connection" \
+                                        "TLS negotiation with NATS failed (${nats_err_code}). Verify server TLS configuration and NATS_TLS_CA_FILE / scheme."
+                                    add_next_step "Verify TLS configuration between ${CONFIG_FILE} (NATS_URL) and the NATS server"
+                                    ;;
+                                protocol_error)
+                                    emit_hint "nats.connection" \
+                                        "Port ${NATS_RESOLVED_PORT} responded, but not with the NATS wire protocol. Check for another service occupying ZATCA_NATS_PORT."
+                                    add_next_step "Check which process listens on ${NATS_RESOLVED_TCP_HOST}:${NATS_RESOLVED_PORT} and align ZATCA_NATS_PORT / NATS_URL in ${CONFIG_FILE}"
+                                    ;;
+                                dns_failed)
+                                    add_next_step "Verify DNS resolution for NATS host $(safe_display_value "$NATS_RESOLVED_CONFIG_HOST") from this host"
+                                    ;;
+                                timeout|tcp_timeout)
+                                    add_next_step "Check host firewall and network reachability to NATS at ${NATS_RESOLVED_TCP_HOST}:${NATS_RESOLVED_PORT}"
+                                    ;;
+                                *)
+                                    add_next_step "Inspect NATS server logs and connectivity to ${NATS_RESOLVED_TCP_HOST}:${NATS_RESOLVED_PORT}"
+                                    ;;
+                            esac
+                        fi
+                        ;;
+                    SHADOW)
+                        if [ "$nf1" = "OK" ]; then
+                            emit_warn "nats.connection.shadowed_password" \
+                                "EARLIER shadowed NATS_PASSWORD on line ${nf2} of ${CONFIG_FILE} AUTHENTICATED to NATS, whereas effective line ${nf3} FAILED — duplicate definition in ${CONFIG_FILE} is overriding the working password (values withheld)"
+                            add_next_step "Remove the stale duplicate NATS_PASSWORD on line ${nf3} of ${CONFIG_FILE} (earlier line ${nf2} authenticated to NATS), then recreate zatca-daemon"
+                        else
+                            emit_info "nats.connection.shadowed_password" \
+                                "shadowed NATS_PASSWORD on line ${nf2} of ${CONFIG_FILE} also failed NATS authentication (${nf3})"
+                        fi
+                        ;;
+                    JS)
+                        if [ "$nf1" = "OK" ]; then
+                            emit_pass "nats.jetstream" \
+                                "direct NATS JetStream query confirmed stream=ZATCA (messages=${nf2} consumers=${nf3} subjects=${nf4:-none})"
+                        elif [ "$nf2" = "stream_missing" ] && [ "$NATS_ONLY" = true ] && [ "$DAEMON_ENABLED" != true ]; then
+                            emit_warn "nats.jetstream" \
+                                "JetStream is reachable directly over NATS, but stream 'ZATCA' does not exist yet (ZATCA_DAEMON_ENABLED is disabled)"
+                        else
+                            mark_failure "FAIL" "nats.jetstream" \
+                                "direct NATS JetStream stream 'ZATCA' check failed (${nf2}: ${nf3})"
+                            case "$nf2" in
+                                jetstream_disabled)
+                                    add_next_step "Ensure NATS JetStream is enabled on the target NATS server (embedded in zatca-daemon)"
+                                    ;;
+                                stream_missing)
+                                    add_next_step "Inspect zatca-daemon startup logs to confirm embedded JetStream initialized the ZATCA stream"
+                                    ;;
+                                permission_denied)
+                                    add_next_step "Verify NATS_USER permissions allow read-only JetStream API queries (\$JS.API.STREAM.INFO.ZATCA)"
+                                    ;;
+                                *)
+                                    add_next_step "Verify JetStream health and stream ZATCA on NATS at ${NATS_RESOLVED_TCP_HOST}:${NATS_RESOLVED_PORT}"
+                                    ;;
+                            esac
+                        fi
+                        ;;
+                    ONBOARD)
+                        ob_db="$nf1"
+                        ob_status="$nf2"
+                        ob_code="$nf3"
+                        ob_detail="$nf4"
+                        case "$ob_status" in
+                            OK)
+                                emit_pass "nats.onboard.${ob_db}" \
+                                    "live ZATCA onboarding responder active on control.zatca.onboard.${ob_db}.* (side-effect-free validation probe rejected empty payload as expected)"
+                                ;;
+                            NO_RESPONDER)
+                                mark_failure "FAIL" "nats.onboard.${ob_db}" \
+                                    "no active ZATCA onboarding responder subscribed on control.zatca.onboard.${ob_db}.* (NATS 503 No Responders)"
+                                emit_hint "nats.onboard.${ob_db}" \
+                                    "Backend onboarding requests for DBNAME=${ob_db} will receive 503 until zatca-daemon subscribes to control.zatca.onboard.${ob_db}.*. Confirm the tenant is registered/enabled in zatca_master, matches TENANT_DB_PREFIX, and zatca-daemon is connected to this NATS server."
+                                add_next_step "Verify tenant DB '${ob_db}' is enabled in zatca_master and within TENANT_DB_PREFIX, then check zatca-daemon logs"
+                                ;;
+                            UNEXPECTED_ACCEPT)
+                                mark_failure "FAIL" "nats.onboard.${ob_db}" \
+                                    "SAFETY FAIL: side-effect-free empty onboarding probe on control.zatca.onboard.${ob_db}.0 was unexpectedly accepted (${ob_detail})"
+                                ;;
+                            *)
+                                mark_failure "FAIL" "nats.onboard.${ob_db}" \
+                                    "onboarding responder probe on control.zatca.onboard.${ob_db}.0 failed (${ob_code}: ${ob_detail})"
+                                ;;
+                        esac
+                        ;;
+                esac
+            done <<< "$nats_probe_output"
+
+            if [ "$NATS_CONNECTION_OK" != true ] && [ "${#ARG_TENANT_DBS[@]}" -gt 0 ]; then
+                for ob_db in "${ARG_TENANT_DBS[@]}"; do
+                    mark_failure "NOT VERIFIED" "nats.onboard.${ob_db}" \
+                        "skipped onboarding responder probe for ${ob_db} because direct NATS connection failed"
+                done
+            fi
+        fi
+    fi
+fi
+
+# -----------------------------------------------------------------------------
+# Stage 5B: Live Daemon Monitor Health (/healthz), JetStream (/jsz) & Logs
+# -----------------------------------------------------------------------------
 health_output=""
 health_exit_status=125
 health_probe_started=false
 if [ "$DB_ONLY" = true ]; then
     emit_info "daemon.health" "skipped live /healthz, /jsz, and container log checks (--db-only mode)"
+elif [ "$NATS_ONLY" = true ]; then
+    emit_info "daemon.health" "skipped live /healthz, /jsz, and container log checks (--nats-only mode)"
 else
     MONITOR_HOST="${ZATCA_NATS_MONITOR_HOST:-127.0.0.1}"
     MONITOR_PORT="${ZATCA_NATS_MONITOR_PORT:-8222}"
@@ -3420,6 +4296,8 @@ emit_stage "Stage 6/6: Tenant Backend Wiring (Dokku)"
 DOKKU_CONTAINER="${DOKKU_CONTAINER:-dokku}"
 if [ "$DB_ONLY" = true ]; then
     emit_info "tenants.dokku" "skipped Dokku tenant wiring checks (--db-only mode)"
+elif [ "$NATS_ONLY" = true ]; then
+    emit_info "tenants.dokku" "skipped Dokku tenant wiring checks (--nats-only mode)"
 elif [ "$HAS_DOCKER" != true ]; then
     emit_info "tenants.dokku" "Docker is unavailable; skipping tenant backend wiring checks"
 elif [ -z "$RUNNING_CONTAINER_NAMES" ] || ! printf '%s\n' "$RUNNING_CONTAINER_NAMES" | grep -qxF "$DOKKU_CONTAINER"; then
@@ -3507,10 +4385,14 @@ app_db_port = cfg.get("DB_PORT", "")
 if app_db_port and exp_db_port and app_db_port != exp_db_port:
     issues.append(f"DB_PORT={safe_disp(app_db_port)} differs from expected {safe_disp(exp_db_port)}")
 
+app_db_name = cfg.get("DBNAME", "").strip()
+if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", app_db_name):
+    app_db_name = ""
+
 if issues:
-    print("WARN\t" + "; ".join(issues))
+    print("WARN\t" + "; ".join(issues) + "\t" + app_db_name)
 else:
-    print("PASS\thost-gateway, NATS_URL, NATS_USER, NATS_PASSWORD, and DB host/port align with selected config")
+    print("PASS\thost-gateway, NATS_URL, NATS_USER, NATS_PASSWORD, and DB host/port align with selected config\t" + app_db_name)
 PY
         fi
         while IFS= read -r app_name; do
@@ -3523,13 +4405,70 @@ PY
                         python3 -c "$py_stage6_audit" "$app_name" "$expected_app_mysql_host" "$expected_mysql_port" "$SECRETS_FILE" 2>/dev/null || true
                 )"
                 if [ -n "$tenant_audit" ]; then
-                    IFS=$'\t' read -r tstatus tmsg <<< "$tenant_audit"
+                    IFS=$'\t' read -r tstatus tmsg app_db_name <<< "$tenant_audit"
                     if [ "$tstatus" = "PASS" ]; then
                         emit_pass "tenants.wiring.${app_name}" "$tmsg"
                     else
                         emit_warn "tenants.wiring.${app_name}" "$tmsg"
                         tenant_short="${app_name%-backend}"
                         add_next_step "Sync tenant '${tenant_short}' NATS/host-gateway wiring: bash scripts/deployctl.sh --config ${CONFIG_FILE} tenant update ${tenant_short} --restart"
+                    fi
+
+                    if [ -n "${app_db_name:-}" ] && [ "$NATS_CONNECTION_OK" = true ]; then
+                        already_probed=false
+                        if [ "${#ARG_TENANT_DBS[@]}" -gt 0 ]; then
+                            for explicit_db in "${ARG_TENANT_DBS[@]}"; do
+                                if [ "$explicit_db" = "$app_db_name" ]; then
+                                    already_probed=true
+                                    break
+                                fi
+                            done
+                        fi
+                        if [ "$already_probed" = true ]; then
+                            emit_info "tenants.onboard.${app_name}" "DBNAME=${app_db_name} onboarding responder already checked in Stage 5 (--tenant-db)"
+                        elif [ -n "$EFFECTIVE_TENANT_DB_PREFIX" ] && [[ "$app_db_name" != "${EFFECTIVE_TENANT_DB_PREFIX}"* ]]; then
+                            emit_info "tenants.onboard.${app_name}" "skipped onboarding responder probe for DBNAME=${app_db_name} (outside active TENANT_DB_PREFIX=${EFFECTIVE_TENANT_DB_PREFIX})"
+                        else
+                            tenant_ob_out="$(
+                                run_direct_nats_probe \
+                                    "onboard" \
+                                    "$NATS_RESOLVED_SCHEME" \
+                                    "$NATS_RESOLVED_TCP_HOST" \
+                                    "$NATS_RESOLVED_PORT" \
+                                    "$NATS_RESOLVED_CONFIG_HOST" \
+                                    "$NATS_PROBE_TIMEOUT" \
+                                    "0" \
+                                    "" \
+                                    "$app_db_name" 2>/dev/null || true
+                            )"
+                            while IFS=$'\t' read -r ob_tag ob_db ob_st ob_code ob_detail; do
+                                if [ "$ob_tag" = "CONN" ] && [ "$ob_db" = "FAIL" ]; then
+                                    emit_warn "tenants.onboard.${app_name}" \
+                                        "onboarding responder probe for DBNAME=${app_db_name} could not reconnect to NATS (${ob_st}: ${ob_code})"
+                                    continue
+                                fi
+                                [ "$ob_tag" = "ONBOARD" ] || continue
+                                case "$ob_st" in
+                                    OK)
+                                        emit_pass "tenants.onboard.${app_name}" \
+                                            "live ZATCA onboarding responder active for DBNAME=${ob_db} on control.zatca.onboard.${ob_db}.*"
+                                        ;;
+                                    NO_RESPONDER)
+                                        emit_warn "tenants.onboard.${app_name}" \
+                                            "no active ZATCA onboarding responder for DBNAME=${ob_db} (NATS 503 No Responders; backend ZATCA onboarding returns 503 until tenant is enabled in zatca_master)"
+                                        add_next_step "If tenant '${app_name%-backend}' (DBNAME=${ob_db}) uses ZATCA, verify it is registered/enabled in zatca_master and picked up by zatca-daemon"
+                                        ;;
+                                    UNEXPECTED_ACCEPT)
+                                        mark_failure "FAIL" "tenants.onboard.${app_name}" \
+                                            "SAFETY FAIL: empty onboarding probe for DBNAME=${ob_db} was unexpectedly accepted (${ob_detail})"
+                                        ;;
+                                    *)
+                                        emit_warn "tenants.onboard.${app_name}" \
+                                            "onboarding responder probe for DBNAME=${ob_db} did not complete (${ob_code}: ${ob_detail})"
+                                        ;;
+                                esac
+                            done <<< "$tenant_ob_out"
+                        fi
                     fi
                 fi
             fi
@@ -3554,8 +4493,10 @@ fi
 if [ "$VERIFICATION_OK" = true ]; then
     if [ "$DB_ONLY" = true ]; then
         printf 'OVERALL PASS | selected configuration and direct host-Bash MySQL database access verified without Docker; daemon runtime, /healthz, JetStream, and external invoice submission were not tested\n'
+    elif [ "$NATS_ONLY" = true ]; then
+        printf 'OVERALL PASS | selected configuration and direct NATS connection verified without Docker or MySQL; daemon runtime, database access, /healthz, and external invoice submission were not tested\n'
     else
-        printf 'OVERALL PASS | selected configuration, database access, active-branch consumer readiness, and daemon health verified; external invoice submission was not tested\n'
+        printf 'OVERALL PASS | selected configuration, database access, direct NATS connection, active-branch consumer readiness, and daemon health verified; external invoice submission was not tested\n'
     fi
     exit 0
 fi

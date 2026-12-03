@@ -86,6 +86,12 @@ expect_plan "bash scripts/verify-zatca-environment.sh --verbose --config /opt/de
 expect_plan "bash scripts/verify-zatca-environment.sh --db-only --verbose --config /opt/deployment/config.prod.env" \
     --env-file=/opt/deployment/config.prod.env db verify-zatca --verbose
 
+expect_plan "bash scripts/verify-zatca-environment.sh --nats-only --tenant-db tenant_dev_acme --config /opt/deployment/config.prod.env" \
+    --env-file=/opt/deployment/config.prod.env nats verify --tenant-db tenant_dev_acme
+
+expect_plan "bash scripts/verify-zatca-environment.sh --nats-only --config /opt/deployment/config.prod.env" \
+    --config /opt/deployment/config.prod.env stack verify-nats
+
 expect_plan "bash scripts/verify-zatca-environment.sh" \
     setup verify
 

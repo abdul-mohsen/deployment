@@ -20,6 +20,8 @@ services:
       ZO_COMPACT_EXTENDED_DATA_RETENTION_DAYS: ${OBS_OPENOBSERVE_RETENTION_DAYS:-14}
       ZO_IGNORE_FILE_RETENTION_BY_STREAM: ${OBS_OPENOBSERVE_IGNORE_STREAM_RETENTION:-false}
       ZO_COMPACT_DELETE_FILES_DELAY_HOURS: ${OBS_OPENOBSERVE_DELETE_DELAY_HOURS:-2}
+      ZO_MEM_TABLE_MAX_SIZE: ${OBS_OPENOBSERVE_MEM_TABLE_MAX_SIZE:-67108864}
+      ZO_MEMORY_CACHE_MAX_SIZE: ${OBS_OPENOBSERVE_MEMORY_CACHE_MAX_SIZE:-128}
     expose:
       - "5080"
       - "5081"
@@ -83,13 +85,52 @@ services:
       start_period: 10s
     logging: *openobserve-logging
 
+  # Read-only Dozzle companion for instant live multi-container tailing and
+  # 24h crashed/OOM container visibility. Connects only through the read-only
+  # filtered Docker API boundary and binds strictly to loopback by default.
+  dozzle-openobserve:
+    image: amir20/dozzle:v11.6.0@sha256:1c9b6b9f6b020482ad79059733b78105dd4e66e349fe451e00e140e20462fc8c
+    profiles: ["openobserve"]
+    restart: unless-stopped
+    depends_on:
+      docker-api-filter-openobserve:
+        condition: service_started
+    environment:
+      DOCKER_HOST: tcp://docker-api-filter-openobserve:2375
+      DOZZLE_NO_ANALYTICS: "true"
+      DOZZLE_ENABLE_ACTIONS: "false"
+      DOZZLE_ENABLE_SHELL: "false"
+      DOZZLE_BASE: ${OBS_DOZZLE_BASE:-/}
+    ports:
+      - "${OBS_DOZZLE_BIND:-127.0.0.1}:${OBS_DOZZLE_PORT:-8089}:8080"
+    expose: ["8080"]
+    networks: [openobserve-core, openobserve-ui]
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /data
+    mem_limit: ${OBS_DOZZLE_MEMORY_LIMIT:-128m}
+    cpus: "${OBS_DOZZLE_CPUS:-0.25}"
+    pids_limit: ${OBS_DOZZLE_PIDS_LIMIT:-64}
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "/dozzle", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
+    logging: *openobserve-logging
+
   docker-socket-proxy-openobserve:
     image: tecnativa/docker-socket-proxy:0.1.2@sha256:dc8ec925b1360c54e6bf350602d6faac4e33c5d8d809118e4c000c0b14a4529a
     profiles: ["openobserve"]
     restart: unless-stopped
     environment:
       CONTAINERS: "1"
-      EVENTS: "0"
+      # Read-only event stream for Dozzle live container status and
+      # resource-exporter crash/OOM lifecycle persistence.
+      EVENTS: "1"
       # Alloy discovery computes per-container network labels through the
       # read-only Docker networks API.
       NETWORKS: "1"
@@ -110,7 +151,8 @@ services:
       DISTRIBUTION: "0"
       GRPC: "0"
       IMAGES: "0"
-      INFO: "0"
+      # Read-only engine metadata needed by Dozzle.
+      INFO: "1"
       NODES: "0"
       PLUGINS: "0"
       SECRETS: "0"
@@ -244,6 +286,8 @@ services:
         condition: service_started
     expose: ["8080"]
     networks: [openobserve-core]
+    labels:
+      com.ifritah.observability: "resource-exporter"
     read_only: true
     tmpfs:
       - /tmp
@@ -258,6 +302,77 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+    logging: *openobserve-logging
+
+  # Optional NATS/JetStream Prometheus exporter. Start with
+  # --profile openobserve-nats when zatca-daemon or NATS monitoring is enabled.
+  # All ports remain private and unbound on the host.
+  nats-exporter-openobserve:
+    image: natsio/prometheus-nats-exporter:0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255
+    profiles: ["openobserve-nats"]
+    restart: unless-stopped
+    command:
+      - "-varz"
+      - "-connz"
+      - "-healthz"
+      - "-jsz=all"
+      - "-use_internal_server_id"
+      - "-p"
+      - "7777"
+      - "${OBS_NATS_MONITOR_URL:-http://zatca-daemon:8222}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    expose: ["7777"]
+    networks: [openobserve-core, openobserve-exporters]
+    labels:
+      com.ifritah.observability: "nats-exporter"
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: ${OBS_NATS_EXPORTER_MEMORY_LIMIT:-64m}
+    cpus: "${OBS_NATS_EXPORTER_CPUS:-0.15}"
+    pids_limit: ${OBS_NATS_EXPORTER_PIDS_LIMIT:-64}
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    logging: *openobserve-logging
+
+  # Optional MySQL performance_schema/InnoDB Prometheus exporter. Start with
+  # --profile openobserve-mysql once least-privileged monitoring credentials
+  # are configured. Default --profile openobserve startup fails open without it.
+  mysql-exporter-openobserve:
+    image: prom/mysqld-exporter:v0.21.0@sha256:afad0c59a154fea24ca5ea0e6f95f2b0b168601b111266963dc8a347715b5318
+    profiles: ["openobserve-mysql"]
+    restart: unless-stopped
+    command:
+      - "--mysqld.address=${OBS_MYSQL_EXPORTER_ADDRESS:-host.docker.internal:3306}"
+      - "--mysqld.username=${OBS_MYSQL_EXPORTER_USER:-ifritah_exporter}"
+      - "--no-collect.global_variables"
+      - "--no-collect.slave_status"
+      - "--no-collect.perf_schema.eventsstatements"
+      - "--no-collect.perf_schema.tablelocks"
+      - "--no-collect.info_schema.tables"
+      - "--collect.perf_schema.eventsstatementssum"
+      - "--collect.perf_schema.eventswaits"
+      - "--collect.info_schema.innodb_metrics"
+      - "--collect.info_schema.processlist"
+      - "--exporter.lock_wait_timeout=2"
+      - "--exporter.max_open_connections=2"
+    environment:
+      MYSQLD_EXPORTER_PASSWORD: ${OBS_MYSQL_EXPORTER_PASSWORD:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    expose: ["9104"]
+    networks: [openobserve-core, openobserve-exporters]
+    labels:
+      com.ifritah.observability: "mysql-exporter"
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: ${OBS_MYSQL_EXPORTER_MEMORY_LIMIT:-128m}
+    cpus: "${OBS_MYSQL_EXPORTER_CPUS:-0.25}"
+    pids_limit: ${OBS_MYSQL_EXPORTER_PIDS_LIMIT:-64}
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
     logging: *openobserve-logging
 
   alloy-openobserve:
@@ -278,6 +393,7 @@ services:
       - /etc/alloy/config.alloy
     volumes:
       - ./observability/openobserve/config.alloy:/etc/alloy/config.alloy:ro
+      - ${OBS_NGINX_LOG_DIR:-./observability/openobserve/nginx-logs}:/var/log/nginx-obs:ro
       - openobserve-alloy-data:/var/lib/alloy
     depends_on:
       docker-api-filter-openobserve:
@@ -315,6 +431,8 @@ networks:
     internal: true
   openobserve-ui:
     name: ifritah-observability-openobserve-ui
+  openobserve-exporters:
+    name: ifritah-observability-openobserve-exporters
 
 volumes:
   openobserve-data:

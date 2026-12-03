@@ -435,6 +435,180 @@
         "${OPENOBSERVE_ALERT_DESTINATION_NAME}"
       ],
       "enabled": false
+    },
+    {
+      "name": "Ifritah - Container OOM kill detected",
+      "stream_type": "metrics",
+      "stream_name": "ifritah_container_oom_kills_total",
+      "description": "Notify when any allow-listed container experiences an OOM kill within ten minutes.",
+      "query_condition": {
+        "type": "promql",
+        "promql": "sum by (container_role) (increase(ifritah_container_oom_kills_total[10m]))",
+        "promql_condition": {
+          "column": "value",
+          "operator": ">=",
+          "value": 1
+        }
+      },
+      "trigger_condition": {
+        "period": 10,
+        "operator": ">=",
+        "threshold": 1,
+        "frequency": 5,
+        "frequency_type": "minutes",
+        "silence": 30
+      },
+      "destinations": [
+        "${OPENOBSERVE_ALERT_DESTINATION_NAME}"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "Ifritah - Container non-zero exit",
+      "stream_type": "metrics",
+      "stream_name": "ifritah_container_nonzero_exits_total",
+      "description": "Notify when an allow-listed container crashes with a non-zero exit code within ten minutes.",
+      "query_condition": {
+        "type": "promql",
+        "promql": "sum by (container_role) (increase(ifritah_container_nonzero_exits_total[10m]))",
+        "promql_condition": {
+          "column": "value",
+          "operator": ">=",
+          "value": 1
+        }
+      },
+      "trigger_condition": {
+        "period": 10,
+        "operator": ">=",
+        "threshold": 1,
+        "frequency": 5,
+        "frequency_type": "minutes",
+        "silence": 30
+      },
+      "destinations": [
+        "${OPENOBSERVE_ALERT_DESTINATION_NAME}"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "Ifritah - Edge 502 and 5xx spike",
+      "stream_type": "logs",
+      "stream_name": "ifritah_logs_v1",
+      "description": "Notify when five or more Nginx edge 502/503/504 or 5xx responses occur in ten minutes.",
+      "query_condition": {
+        "type": "sql",
+        "sql": "SELECT COUNT(*) AS alert_count FROM \"ifritah_logs_v1\" WHERE _timestamp >= now() - INTERVAL '10 minutes' AND service_name = 'ifritah-nginx' AND (status_code IN (502, 503, 504) OR status_class = '5xx')"
+      },
+      "trigger_condition": {
+        "period": 10,
+        "operator": ">=",
+        "threshold": 5,
+        "frequency": 5,
+        "frequency_type": "minutes",
+        "silence": 30
+      },
+      "destinations": [
+        "${OPENOBSERVE_ALERT_DESTINATION_NAME}"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "Ifritah - Slow transactions or SQL spans",
+      "stream_type": "traces",
+      "stream_name": "ifritah_traces_v1",
+      "description": "Notify when five or more trace spans exceed 2000 ms within ten minutes.",
+      "query_condition": {
+        "type": "sql",
+        "sql": "SELECT COUNT(*) AS alert_count FROM \"ifritah_traces_v1\" WHERE _timestamp >= now() - INTERVAL '10 minutes' AND duration_ms >= 2000"
+      },
+      "trigger_condition": {
+        "period": 10,
+        "operator": ">=",
+        "threshold": 5,
+        "frequency": 5,
+        "frequency_type": "minutes",
+        "silence": 30
+      },
+      "destinations": [
+        "${OPENOBSERVE_ALERT_DESTINATION_NAME}"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "Ifritah - ZATCA daemon errors",
+      "stream_type": "logs",
+      "stream_name": "ifritah_logs_v1",
+      "description": "Notify when ZATCA daemon or NATS emits error/fatal or failure/timeout events.",
+      "query_condition": {
+        "type": "sql",
+        "sql": "SELECT COUNT(*) AS alert_count FROM \"ifritah_logs_v1\" WHERE _timestamp >= now() - INTERVAL '10 minutes' AND service_name IN ('ifritah-zatca-daemon', 'ifritah-nats') AND (severity IN ('error', 'fatal') OR outcome IN ('failure', 'timeout'))"
+      },
+      "trigger_condition": {
+        "period": 10,
+        "operator": ">=",
+        "threshold": 1,
+        "frequency": 5,
+        "frequency_type": "minutes",
+        "silence": 30
+      },
+      "destinations": [
+        "${OPENOBSERVE_ALERT_DESTINATION_NAME}"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "Ifritah - NATS JetStream consumer backlog",
+      "stream_type": "metrics",
+      "stream_name": "jetstream_consumer_num_pending",
+      "description": "Notify when JetStream pending plus ack-pending messages exceed 500.",
+      "query_condition": {
+        "type": "promql",
+        "promql": "sum(jetstream_consumer_num_pending) + sum(jetstream_consumer_num_ack_pending)",
+        "promql_condition": {
+          "column": "value",
+          "operator": ">=",
+          "value": 500
+        }
+      },
+      "trigger_condition": {
+        "period": 10,
+        "operator": ">=",
+        "threshold": 500,
+        "frequency": 5,
+        "frequency_type": "minutes",
+        "silence": 30
+      },
+      "destinations": [
+        "${OPENOBSERVE_ALERT_DESTINATION_NAME}"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "Ifritah - MySQL slow query spike",
+      "stream_type": "metrics",
+      "stream_name": "mysql_global_status_slow_queries",
+      "description": "Notify when ten or more MySQL slow queries are recorded within ten minutes.",
+      "query_condition": {
+        "type": "promql",
+        "promql": "increase(mysql_global_status_slow_queries[10m])",
+        "promql_condition": {
+          "column": "value",
+          "operator": ">=",
+          "value": 10
+        }
+      },
+      "trigger_condition": {
+        "period": 10,
+        "operator": ">=",
+        "threshold": 10,
+        "frequency": 5,
+        "frequency_type": "minutes",
+        "silence": 30
+      },
+      "destinations": [
+        "${OPENOBSERVE_ALERT_DESTINATION_NAME}"
+      ],
+      "enabled": false
     }
   ]
 }

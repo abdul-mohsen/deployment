@@ -40,13 +40,18 @@ The defaults are intentionally conservative:
 |---|---:|---|
 | `OBS_OPENOBSERVE_BIND` | `127.0.0.1` | Host publication is loopback-only |
 | `OBS_OPENOBSERVE_PORT` | `5080` | Only the UI/API port is host-published |
+| `OBS_DOZZLE_BIND` | `127.0.0.1` | Dozzle live log companion is loopback-only |
+| `OBS_DOZZLE_PORT` | `8089` | Read-only Dozzle UI port (no actions/shell) |
 | `OBS_OPENOBSERVE_RETENTION_DAYS` | `14` | Local telemetry retention |
 | `OBS_OPENOBSERVE_MEMORY_LIMIT` | `1g` | Container memory limit |
+| `OBS_OPENOBSERVE_MEM_TABLE_MAX_SIZE` | `67108864` | Bounded OpenObserve in-memory write buffer |
+| `OBS_OPENOBSERVE_MEMORY_CACHE_MAX_SIZE` | `128` | Bounded OpenObserve query cache (MiB) |
 | `OBS_OPENOBSERVE_CPUS` | `1.00` | Container CPU limit |
 | `OBS_OPENOBSERVE_PIDS_LIMIT` | `256` | Container process limit |
 | `OBS_OPENOBSERVE_QUEUE_MAX_BYTES` | `67108864` | Gateway disk queue cap per signal |
 | `OBS_OPENOBSERVE_MAX_BODY_BYTES` | `4194304` | Maximum OTLP request body |
 | `OBS_OPENOBSERVE_RESOURCE_POLL_INTERVAL` | `15s` | Resource exporter poll interval |
+| `OBS_NGINX_LOG_DIR` | empty no-op | Optional host/Dokku Nginx log dir (read-only) |
 
 Do not bind the UI edge to `0.0.0.0` unless an operator-approved firewall and
 authenticated TLS reverse-proxy path are in place. OpenObserve and telemetry
@@ -259,15 +264,46 @@ private application OTLP ─┼─> Alloy ─> gateway queues ─> OpenObserve
 node-exporter/resources ──┘       └─> private health metrics
 ```
 
-Only the OpenObserve Alloy instance reads the filtered Docker API. It accepts
-dashboard containers carrying `com.ifritah.observability=dashboard` and Dokku
-web containers whose `com.dokku.app-name` label is
-`<tenant>-backend` or `<tenant>-frontend`; arbitrary containers are rejected.
+Only the OpenObserve Alloy instance reads the filtered Docker API for durable
+ingestion, while the read-only `dozzle-openobserve` companion
+(`127.0.0.1:8089`, `DOZZLE_ENABLE_ACTIONS=false`, `DOZZLE_ENABLE_SHELL=false`,
+`DOZZLE_NO_ANALYTICS=true`) uses the same filtered read-only Docker API for
+instant multi-container tailing and 24-hour crashed/OOM container inspection.
+Alloy accepts dashboard containers carrying
+`com.ifritah.observability=dashboard`, Dokku web containers whose
+`com.dokku.app-name` label is `<tenant>-backend` or `<tenant>-frontend`, and
+platform containers (`zatca-daemon`, `nats`, `dokku`, plus
+`resource-exporter-openobserve` crash/OOM lifecycle events); arbitrary
+containers are rejected.
 The collector uses Dokku app labels instead of container names because Dokku
 container-name formats vary by version. The Docker socket is mounted only into
 the read-only socket proxy, followed by an Nginx method/path filter. The
-resource exporter aggregates by `container_role` and never emits container,
-tenant, request, trace, or resource IDs as metric labels.
+resource exporter aggregates by `container_role` (including OOM kill and
+non-zero exit counters/gauges persisted across auto-healing) and never emits
+container, tenant, request, trace, or resource IDs as metric labels.
+
+### Optional host Nginx, NATS JetStream, and MySQL collectors
+
+- **Host/Dokku Nginx JSON logs**: install the format in
+  `dashboard/observability/openobserve/nginx-json-logging.conf.example` and set
+  `OBS_NGINX_LOG_DIR=/var/log/nginx` in `dashboard/observability/openobserve.env`.
+  When unset, Alloy mounts the tracked empty read-only directory as a safe no-op.
+- **NATS JetStream metrics**: set `OBS_NATS_MONITOR_URL` inside the protected
+  `observability/openobserve.env` file and include `--profile openobserve-nats`
+  when starting Compose (`nats-exporter-openobserve` stays unbound on host port
+  `7777` and is discovered dynamically by Alloy).
+- **MySQL `performance_schema` metrics**: configure a least-privileged MySQL
+  monitoring user (`PROCESS`, `REPLICATION CLIENT`, `SELECT` on
+  `performance_schema.*` with `MAX_USER_CONNECTIONS 3`), set
+  `OBS_MYSQL_EXPORTER_ADDRESS`, `OBS_MYSQL_EXPORTER_USER`, and
+  `OBS_MYSQL_EXPORTER_PASSWORD` in `observability/openobserve.env`, and include
+  `--profile openobserve-mysql`. Default `--profile openobserve` startup fails
+  open without these credentials.
+- **Dashboard deep-links**: set optional `OBSERVABILITY_UI_URL` and
+  `DOZZLE_UI_URL` (`http://` or `https://` only) in `dashboard.env` or
+  `config.env` to show admin-only external links (`target="_blank"
+  rel="noopener noreferrer"`) in the Fleet header and per-tenant Quick links.
+  The dashboard never proxies OpenObserve or Dozzle.
 
 Check the private services and bounded health metrics from inside the profile
 network (do not publish these ports for convenience):

@@ -38,6 +38,25 @@ discovery.docker "frontend" {
 	}
 }
 
+// Platform services (zatca-daemon, nats, dokku) and resource-exporter
+// crash/OOM lifecycle events are collected explicitly via Docker discovery.
+discovery.docker "platform" {
+	host             = "http://docker-api-filter-openobserve:2375"
+	refresh_interval = "30s"
+}
+
+// Optional exporters (nats-exporter-openobserve, mysql-exporter-openobserve)
+// are discovered dynamically when their opt-in Compose profiles are started.
+discovery.docker "exporters" {
+	host             = "http://docker-api-filter-openobserve:2375"
+	refresh_interval = "30s"
+
+	filter {
+		name   = "label"
+		values = ["com.ifritah.observability"]
+	}
+}
+
 discovery.relabel "dashboard_allowlist" {
 	targets = discovery.docker.dashboard.targets
 
@@ -124,6 +143,133 @@ discovery.relabel "frontend_allowlist" {
 	}
 }
 
+discovery.relabel "platform_allowlist" {
+	targets = discovery.docker.platform.targets
+
+	rule {
+		source_labels = ["__meta_docker_container_name", "__meta_docker_container_label_com_ifritah_observability"]
+		separator     = ";"
+		regex         = "^/?(?:zatca-daemon(?:[-.][a-z0-9-]+)?|nats(?:[-.][a-z0-9-]+)?|dokku);.*|^[^;]*;resource-exporter$"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "^/?zatca-daemon(?:[-.][a-z0-9-]+)?$"
+		target_label  = "container_role"
+		replacement   = "zatca"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "^/?zatca-daemon(?:[-.][a-z0-9-]+)?$"
+		target_label  = "service_name"
+		replacement   = "ifritah-zatca-daemon"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "^/?nats(?:[-.][a-z0-9-]+)?$"
+		target_label  = "container_role"
+		replacement   = "nats"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "^/?nats(?:[-.][a-z0-9-]+)?$"
+		target_label  = "service_name"
+		replacement   = "ifritah-nats"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "^/?dokku$"
+		target_label  = "container_role"
+		replacement   = "dokku"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "^/?dokku$"
+		target_label  = "service_name"
+		replacement   = "ifritah-dokku"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_ifritah_observability"]
+		regex         = "^resource-exporter$"
+		target_label  = "container_role"
+		replacement   = "observability"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_ifritah_observability"]
+		regex         = "^resource-exporter$"
+		target_label  = "service_name"
+		replacement   = "ifritah-resource-exporter"
+	}
+}
+
+discovery.relabel "nats_exporter_targets" {
+	targets = discovery.docker.exporters.targets
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_ifritah_observability"]
+		regex         = "^nats-exporter$"
+		action        = "keep"
+	}
+
+	rule {
+		target_label = "__address__"
+		replacement  = "nats-exporter-openobserve:7777"
+	}
+
+	rule {
+		target_label = "__metrics_path__"
+		replacement  = "/metrics"
+	}
+
+	rule {
+		target_label = "service_name"
+		replacement  = "ifritah-nats-exporter"
+	}
+
+	rule {
+		target_label = "host_role"
+		replacement  = "deployment"
+	}
+}
+
+discovery.relabel "mysql_exporter_targets" {
+	targets = discovery.docker.exporters.targets
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_ifritah_observability"]
+		regex         = "^mysql-exporter$"
+		action        = "keep"
+	}
+
+	rule {
+		target_label = "__address__"
+		replacement  = "mysql-exporter-openobserve:9104"
+	}
+
+	rule {
+		target_label = "__metrics_path__"
+		replacement  = "/metrics"
+	}
+
+	rule {
+		target_label = "service_name"
+		replacement  = "ifritah-mysql-exporter"
+	}
+
+	rule {
+		target_label = "host_role"
+		replacement  = "deployment"
+	}
+}
+
 // Backend metrics are scraped from the private tenant-ingest network. The
 // target is rewritten from the allow-listed Dokku app name so no arbitrary
 // host/port can be supplied through container labels. The OTel receiver below
@@ -141,6 +287,35 @@ discovery.relabel "backend_metrics" {
 	rule {
 		target_label = "__metrics_path__"
 		replacement  = "/metrics"
+	}
+}
+
+// ZATCA daemon Prometheus /metrics is scraped privately over the ingest
+// network using Bearer METRICS_TOKEN (= OPENOBSERVE_TENANT_OTLP_TOKEN).
+discovery.relabel "zatca_metrics" {
+	targets = discovery.docker.platform.targets
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "^/?(zatca-daemon(?:[-.][a-z0-9-]+)?)$"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "^/?(zatca-daemon(?:[-.][a-z0-9-]+)?)$"
+		target_label  = "__address__"
+		replacement   = "$1:8222"
+	}
+
+	rule {
+		target_label = "__metrics_path__"
+		replacement  = "/metrics"
+	}
+
+	rule {
+		target_label = "service_name"
+		replacement  = "ifritah-zatca-daemon"
 	}
 }
 
@@ -165,6 +340,39 @@ loki.source.docker "frontend" {
 	forward_to = [loki.process.frontend.receiver]
 }
 
+loki.source.docker "platform" {
+	host       = "http://docker-api-filter-openobserve:2375"
+	targets    = discovery.relabel.platform_allowlist.output
+	labels     = {"source" = "docker"}
+	forward_to = [loki.process.platform.receiver]
+}
+
+// Opt-in host/Dokku Nginx JSON access & error log collection. When
+// OBS_NGINX_LOG_DIR is unset, /var/log/nginx-obs is an empty read-only
+// directory so this file_match safely produces zero targets.
+local.file_match "nginx_logs" {
+	path_targets = [
+		{
+			__path__       = "/var/log/nginx-obs/*access*.log",
+			container_role = "nginx",
+			service_name   = "ifritah-nginx",
+			nginx_stream   = "access",
+		},
+		{
+			__path__       = "/var/log/nginx-obs/*error*.log",
+			container_role = "nginx",
+			service_name   = "ifritah-nginx",
+			nginx_stream   = "error",
+		},
+	]
+	sync_period = "30s"
+}
+
+loki.source.file "nginx" {
+	targets    = local.file_match.nginx_logs.targets
+	forward_to = [loki.process.nginx.receiver]
+}
+
 prometheus.scrape "backend_http" {
 	job_name        = "ifritah-backend-http"
 	scrape_interval = "15s"
@@ -182,7 +390,24 @@ prometheus.scrape "backend_http" {
 	forward_to = [otelcol.receiver.prometheus.application.receiver]
 }
 
-// The three pipelines intentionally repeat the small normalization stage so
+prometheus.scrape "zatca_daemon" {
+	job_name        = "ifritah-zatca-daemon"
+	scrape_interval = "15s"
+	scrape_timeout  = "5s"
+	body_size_limit = "2MiB"
+	sample_limit    = 2048
+	label_limit     = 16
+	targets         = discovery.relabel.zatca_metrics.output
+
+	authorization {
+		type        = "Bearer"
+		credentials = sys.env("OPENOBSERVE_TENANT_OTLP_TOKEN")
+	}
+
+	forward_to = [otelcol.receiver.prometheus.application.receiver]
+}
+
+// The pipelines intentionally repeat the small normalization stage so
 // service identity never comes from an untrusted log field.
 loki.process "backend" {
 	forward_to = [otelcol.receiver.loki.docker.receiver]
@@ -191,13 +416,31 @@ loki.process "backend" {
 		values = ["container_role", "service_name", "tenant_id"]
 	}
 
-	stage.docker { }
-
 	stage.decolorize { }
 
 	stage.replace {
-		expression = "[\\x00-\\x1F\\x7F]"
+		expression = "([\\x00-\\x1F\\x7F])"
 		replace    = " "
+	}
+
+	stage.replace {
+		expression = "(eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})"
+		replace    = "[REDACTED_JWT]"
+	}
+
+	stage.replace {
+		expression = "(?i)(?:bearer|basic)[[:space:]]+([A-Za-z0-9._~+/=-]{8,})"
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = "[a-z][a-z0-9+.-]*://[^/:[:space:]\"']+:([^@[:space:]\"']+)@"
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = "[^/:[:space:]\"']+:([^@[:space:]\"']+)@tcp\\("
+		replace    = "[REDACTED]"
 	}
 
 	stage.drop {
@@ -211,7 +454,6 @@ loki.process "backend" {
 	}
 
 	stage.regex {
-		source     = "output"
 		expression = `(?P<redaction_candidate>[0-9][0-9 -]{11,30}[0-9])`
 	}
 
@@ -220,7 +462,6 @@ loki.process "backend" {
 	}
 
 	stage.json {
-		source      = "output"
 		expressions = {
 			event_time_input             = "event_time",
 			timestamp_input              = "time",
@@ -274,7 +515,6 @@ loki.process "backend" {
 	}
 
 	stage.logfmt {
-		source  = "output"
 		mapping = {
 			timestamp              = "",
 			severity_input         = "severity",
@@ -576,9 +816,9 @@ loki.process "backend" {
 	}
 
 	stage.limit {
-		rate  = 1000
-		burst = 2000
-		drop  = true
+		rate  = 2000
+		burst = 4000
+		drop  = false
 	}
 }
 
@@ -589,13 +829,31 @@ loki.process "frontend" {
 		values = ["container_role", "service_name", "tenant_id"]
 	}
 
-	stage.docker { }
-
 	stage.decolorize { }
 
 	stage.replace {
-		expression = "[\\x00-\\x1F\\x7F]"
+		expression = "([\\x00-\\x1F\\x7F])"
 		replace    = " "
+	}
+
+	stage.replace {
+		expression = "(eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})"
+		replace    = "[REDACTED_JWT]"
+	}
+
+	stage.replace {
+		expression = "(?i)(?:bearer|basic)[[:space:]]+([A-Za-z0-9._~+/=-]{8,})"
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = "[a-z][a-z0-9+.-]*://[^/:[:space:]\"']+:([^@[:space:]\"']+)@"
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = "[^/:[:space:]\"']+:([^@[:space:]\"']+)@tcp\\("
+		replace    = "[REDACTED]"
 	}
 
 	stage.drop {
@@ -609,7 +867,6 @@ loki.process "frontend" {
 	}
 
 	stage.regex {
-		source     = "output"
 		expression = `(?P<redaction_candidate>[0-9][0-9 -]{11,30}[0-9])`
 	}
 
@@ -618,7 +875,6 @@ loki.process "frontend" {
 	}
 
 	stage.json {
-		source      = "output"
 		expressions = {
 			event_time_input             = "event_time",
 			timestamp_input              = "time",
@@ -672,7 +928,6 @@ loki.process "frontend" {
 	}
 
 	stage.logfmt {
-		source  = "output"
 		mapping = {
 			timestamp              = "",
 			severity_input         = "severity",
@@ -974,9 +1229,9 @@ loki.process "frontend" {
 	}
 
 	stage.limit {
-		rate  = 1000
-		burst = 2000
-		drop  = true
+		rate  = 2000
+		burst = 4000
+		drop  = false
 	}
 }
 
@@ -987,13 +1242,31 @@ loki.process "dashboard" {
 		values = ["container_role", "service_name"]
 	}
 
-	stage.docker { }
-
 	stage.decolorize { }
 
 	stage.replace {
-		expression = "[\\x00-\\x1F\\x7F]"
+		expression = "([\\x00-\\x1F\\x7F])"
 		replace    = " "
+	}
+
+	stage.replace {
+		expression = "(eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})"
+		replace    = "[REDACTED_JWT]"
+	}
+
+	stage.replace {
+		expression = "(?i)(?:bearer|basic)[[:space:]]+([A-Za-z0-9._~+/=-]{8,})"
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = "[a-z][a-z0-9+.-]*://[^/:[:space:]\"']+:([^@[:space:]\"']+)@"
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = "[^/:[:space:]\"']+:([^@[:space:]\"']+)@tcp\\("
+		replace    = "[REDACTED]"
 	}
 
 	stage.drop {
@@ -1007,7 +1280,6 @@ loki.process "dashboard" {
 	}
 
 	stage.regex {
-		source     = "output"
 		expression = `(?P<redaction_candidate>[0-9][0-9 -]{11,30}[0-9])`
 	}
 
@@ -1016,7 +1288,6 @@ loki.process "dashboard" {
 	}
 
 	stage.json {
-		source      = "output"
 		expressions = {
 			event_time_input             = "event_time",
 			timestamp_input              = "time",
@@ -1070,7 +1341,6 @@ loki.process "dashboard" {
 	}
 
 	stage.logfmt {
-		source  = "output"
 		mapping = {
 			timestamp              = "",
 			severity_input         = "severity",
@@ -1373,9 +1643,554 @@ loki.process "dashboard" {
 	}
 
 	stage.limit {
-		rate  = 1000
-		burst = 2000
-		drop  = true
+		rate  = 2000
+		burst = 4000
+		drop  = false
+	}
+}
+
+loki.process "platform" {
+	forward_to = [otelcol.receiver.loki.docker.receiver]
+
+	stage.label_keep {
+		values = ["container_role", "service_name"]
+	}
+
+	stage.decolorize { }
+
+	stage.replace {
+		expression = "([\\x00-\\x1F\\x7F])"
+		replace    = " "
+	}
+
+	stage.replace {
+		expression = "(eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})"
+		replace    = "[REDACTED_JWT]"
+	}
+
+	stage.replace {
+		expression = "(?i)(?:bearer|basic)[[:space:]]+([A-Za-z0-9._~+/=-]{8,})"
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = "[a-z][a-z0-9+.-]*://[^/:[:space:]\"']+:([^@[:space:]\"']+)@"
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = "[^/:[:space:]\"']+:([^@[:space:]\"']+)@tcp\\("
+		replace    = "[REDACTED]"
+	}
+
+	stage.drop {
+		longer_than         = "64KB"
+		drop_counter_reason = "oversized_log"
+	}
+
+	stage.drop {
+		expression          = "(?i)([\"']?(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement)[\"']?[[:space:]]*[:=])"
+		drop_counter_reason = "forbidden_secret_key"
+	}
+
+	stage.regex {
+		expression = `(?P<redaction_candidate>[0-9][0-9 -]{11,30}[0-9])`
+	}
+
+	stage.luhn {
+		replacement = "[REDACTED]"
+	}
+
+	stage.json {
+		expressions = {
+			event_time_input             = "event_time",
+			timestamp_input              = "time",
+			event_type_input             = "event_type",
+			message_input                = "msg",
+			severity_input               = "severity",
+			level_input                  = "level",
+			service_version_input        = "service_version",
+			build_version_input          = "build_version",
+			deployment_environment_input = "deployment_environment",
+			environment_input            = "environment",
+			component_input              = "component",
+			operation_input              = "operation",
+			outcome_input                = "outcome",
+			error_code_input             = "error_code",
+			error_type_input             = "error_type",
+			request_id_input             = "request_id",
+			trace_id_input               = "trace_id",
+			span_id_input                = "span_id",
+			parent_span_id_input         = "parent_span_id",
+			origin_request_id_input      = "origin_request_id",
+			origin_trace_id_input        = "origin_trace_id",
+			operation_id_input           = "operation_id",
+			job_id_input                 = "job_id",
+			tenant_input                 = "tenant",
+			tenant_id_input              = "tenant_id",
+			company_id_input             = "company_id",
+			duration_ms_input            = "duration_ms",
+			dependency_input             = "dependency",
+			attempt_input                = "attempt",
+			retryable_input              = "retryable",
+			resource_type_input          = "resource_type",
+			resource_id_input            = "resource_id",
+			resource_id_hashed_input     = "resource_id_hashed",
+		}
+	}
+
+	stage.logfmt {
+		mapping = {
+			timestamp        = "",
+			severity_input   = "severity",
+			level_input      = "level",
+			event_type_input = "event_type",
+			error_code_input = "error_code",
+			tenant_input     = "tenant",
+			operation_input  = "operation",
+		}
+	}
+
+	stage.regex {
+		expression = `(?i)\[(?P<nats_level>ERR|FTL|WRN|INF|DBG)\]`
+	}
+
+	stage.template {
+		source   = "event_time_candidate"
+		template = `{{ .event_time_input | default .timestamp_input | default .timestamp }}`
+	}
+
+	stage.regex {
+		source     = "event_time_candidate"
+		expression = `^(?P<event_time_valid>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z)$`
+	}
+
+	stage.template {
+		source   = "event_time"
+		template = `{{ .event_time_valid | default .timestamp | default "1970-01-01T00:00:00Z" }}`
+	}
+
+	stage.timestamp {
+		source            = "event_time"
+		format            = "RFC3339Nano"
+		fallback_formats  = ["RFC3339"]
+		action_on_failure = "skip"
+	}
+
+	stage.template {
+		source   = "service_version"
+		template = `{{ .service_version_input | default .build_version_input | default "unknown" | TrimSpace | trunc 128 }}`
+	}
+
+	stage.template {
+		source   = "deployment_environment"
+		template = `{{ $v := ToLower (.deployment_environment_input | default .environment_input | default "unknown") }}{{ if or (eq $v "dev") (eq $v "qa") (eq $v "prod") }}{{ $v }}{{ else }}unknown{{ end }}`
+	}
+
+	stage.template {
+		source   = "severity"
+		template = `{{ $n := ToUpper (.nats_level | default "") }}{{ $v := ToLower (.severity_input | default .level_input | default "") }}{{ if or (eq $v "fatal") (eq $n "FTL") }}fatal{{ else if or (eq $v "error") (eq $n "ERR") }}error{{ else if or (eq $v "warn") (eq $v "warning") (eq $n "WRN") }}warn{{ else if or (eq $v "debug") (eq $n "DBG") }}debug{{ else }}info{{ end }}`
+	}
+
+	stage.template {
+		source   = "event_type_candidate"
+		template = `{{ .event_type_input | default .message_input | default "runtime.lifecycle" }}`
+	}
+
+	stage.regex {
+		source     = "event_type_candidate"
+		expression = `^(?P<event_type_valid>[a-z0-9][a-z0-9_.:-]{0,95})$`
+	}
+
+	stage.template {
+		source   = "component_candidate"
+		template = `{{ .component_input | default .container_role | default "platform" }}`
+	}
+
+	stage.regex {
+		source     = "component_candidate"
+		expression = `^(?P<component_valid>[a-z0-9][a-z0-9_.:-]{0,63})$`
+	}
+
+	stage.template {
+		source   = "operation_candidate"
+		template = `{{ .operation_input | default .event_type_input | default "runtime.lifecycle" }}`
+	}
+
+	stage.regex {
+		source     = "operation_candidate"
+		expression = `^(?P<operation_valid>[a-z0-9][a-z0-9_.:-]{0,95})$`
+	}
+
+	stage.template {
+		source   = "outcome_candidate"
+		template = `{{ if .outcome_input }}{{ .outcome_input }}{{ else if or (eq .severity "error") (eq .severity "fatal") }}failure{{ else }}success{{ end }}`
+	}
+
+	stage.template {
+		source   = "outcome"
+		template = `{{ $v := ToLower (.outcome_candidate | default "success") }}{{ if or (eq $v "success") (eq $v "rejected") (eq $v "conflict") (eq $v "timeout") (eq $v "failure") (eq $v "degraded") (eq $v "dropped") }}{{ $v }}{{ else }}degraded{{ end }}`
+	}
+
+	stage.regex {
+		source     = "error_code_input"
+		expression = `^(?P<error_code_valid>[a-z0-9][a-z0-9_.:-]{0,95})$`
+	}
+
+	stage.regex {
+		source     = "error_type_input"
+		expression = `^(?P<error_type_valid>[a-z0-9][a-z0-9_.:-]{0,127})$`
+	}
+
+	stage.template {
+		source   = "tenant_candidate"
+		template = `{{ .tenant_id_input | default .tenant_input }}`
+	}
+
+	stage.regex {
+		source     = "tenant_candidate"
+		expression = `^(?P<tenant_valid>[a-z0-9][a-z0-9-]{0,62})$`
+	}
+
+	stage.regex {
+		source     = "request_id_input"
+		expression = `^(?P<request_valid>[A-Za-z0-9._-]{1,64})$`
+	}
+
+	stage.regex {
+		source     = "trace_id_input"
+		expression = `^(?P<trace_valid>[0-9a-f]{32})$`
+	}
+
+	stage.regex {
+		source     = "span_id_input"
+		expression = `^(?P<span_valid>[0-9a-f]{16})$`
+	}
+
+	stage.regex {
+		source     = "parent_span_id_input"
+		expression = `^(?P<parent_span_valid>[0-9a-f]{16})$`
+	}
+
+	stage.regex {
+		source     = "origin_request_id_input"
+		expression = `^(?P<origin_request_valid>[A-Za-z0-9._-]{1,64})$`
+	}
+
+	stage.regex {
+		source     = "origin_trace_id_input"
+		expression = `^(?P<origin_trace_valid>[0-9a-f]{32})$`
+	}
+
+	stage.regex {
+		source     = "operation_id_input"
+		expression = `^(?P<operation_id_valid>[A-Za-z0-9._:-]{1,96})$`
+	}
+
+	stage.regex {
+		source     = "job_id_input"
+		expression = `^(?P<job_valid>[A-Za-z0-9._:-]{1,128})$`
+	}
+
+	stage.regex {
+		source     = "company_id_input"
+		expression = `^(?P<company_valid>[A-Za-z0-9._:-]{1,128})$`
+	}
+
+	stage.regex {
+		source     = "duration_ms_input"
+		expression = `^(?P<duration_valid>[0-9]{1,9})$`
+	}
+
+	stage.regex {
+		source     = "dependency_input"
+		expression = `^(?P<dependency_valid>[a-z0-9][a-z0-9.-]{0,63})$`
+	}
+
+	stage.regex {
+		source     = "attempt_input"
+		expression = `^(?P<attempt_valid>[1-9]|10)$`
+	}
+
+	stage.regex {
+		source     = "retryable_input"
+		expression = `^(?P<retryable_valid>true|false)$`
+	}
+
+	stage.regex {
+		source     = "resource_type_input"
+		expression = `^(?P<resource_type_valid>[a-z0-9][a-z0-9_.:-]{0,63})$`
+	}
+
+	stage.regex {
+		source     = "resource_id_input"
+		expression = `^(?P<resource_id_valid>[A-Za-z0-9._:-]{1,128})$`
+	}
+
+	stage.regex {
+		source     = "resource_id_hashed_input"
+		expression = `^(?P<resource_id_hashed_valid>true|false)$`
+	}
+
+	stage.template {
+		source   = "resource_id_hashed_valid"
+		template = `{{ if eq .resource_id_hashed_valid "true" }}true{{ end }}`
+	}
+
+	stage.template {
+		source   = "redaction_applied"
+		template = `{{ if .redaction_candidate }}true{{ else }}false{{ end }}`
+	}
+
+	stage.template {
+		source   = "canonical_json"
+		template = `{"schema_version":1,"event_time":{{ .event_time | toJson }},"signal":"log","event_type":{{ if .event_type_valid }}{{ .event_type_valid | toJson }}{{ else }}"runtime.lifecycle"{{ end }},"severity":{{ .severity | toJson }},"service_name":{{ .service_name | toJson }},"service_version":{{ .service_version | toJson }},"deployment_environment":{{ .deployment_environment | toJson }},"component":{{ if .component_valid }}{{ .component_valid | toJson }}{{ else }}"platform"{{ end }},"operation":{{ if .operation_valid }}{{ .operation_valid | toJson }}{{ else }}"runtime.lifecycle"{{ end }},"outcome":{{ .outcome | toJson }},"error_code":{{ if .error_code_valid }}{{ .error_code_valid | toJson }}{{ else }}null{{ end }},"error_type":{{ if .error_type_valid }}{{ .error_type_valid | toJson }}{{ else }}null{{ end }},"request_id":{{ if .request_valid }}{{ .request_valid | toJson }}{{ else }}null{{ end }},"trace_id":{{ if .trace_valid }}{{ .trace_valid | toJson }}{{ else }}null{{ end }},"span_id":{{ if .span_valid }}{{ .span_valid | toJson }}{{ else }}null{{ end }},"parent_span_id":{{ if .parent_span_valid }}{{ .parent_span_valid | toJson }}{{ else }}null{{ end }},"origin_request_id":{{ if .origin_request_valid }}{{ .origin_request_valid | toJson }}{{ else }}null{{ end }},"origin_trace_id":{{ if .origin_trace_valid }}{{ .origin_trace_valid | toJson }}{{ else }}null{{ end }},"operation_id":{{ if .operation_id_valid }}{{ .operation_id_valid | toJson }}{{ else }}null{{ end }},"job_id":{{ if .job_valid }}{{ .job_valid | toJson }}{{ else }}null{{ end }},"tenant_scope":{{ if .tenant_valid }}"tenant"{{ else }}"control_plane"{{ end }},"tenant_id":{{ if .tenant_valid }}{{ .tenant_valid | toJson }}{{ else }}null{{ end }},"company_id":{{ if .company_valid }}{{ .company_valid | toJson }}{{ else }}null{{ end }},"actor_id":null,"route":null,"method":null,"status_code":null,"status_class":null,"duration_ms":{{ if .duration_valid }}{{ .duration_valid }}{{ else }}null{{ end }},"dependency":{{ if .dependency_valid }}{{ .dependency_valid | toJson }}{{ else }}null{{ end }},"attempt":{{ if .attempt_valid }}{{ .attempt_valid }}{{ else }}null{{ end }},"retryable":{{ if .retryable_valid }}{{ .retryable_valid }}{{ else }}null{{ end }},"build_version":{{ .service_version | toJson }},"build_commit":null,"image_digest":null,"image_channel":null,"scripts_revision":null,"deployment_stage":null,"script":null,"resource_type":{{ if .resource_type_valid }}{{ .resource_type_valid | toJson }}{{ else }}null{{ end }},"resource_id":{{ if and .resource_id_valid .resource_id_hashed_valid }}{{ .resource_id_valid | toJson }}{{ else }}null{{ end }},"resource_id_hashed":{{ if .resource_id_hashed_valid }}{{ .resource_id_hashed_valid }}{{ else }}false{{ end }},"redaction_applied":false,"redaction_rules":[]}`
+	}
+
+	stage.template {
+		source   = "canonical_json"
+		template = `{{ if .redaction_applied }}{{ .canonical_json | replace "\"redaction_applied\":false" "\"redaction_applied\":true" | replace "\"redaction_rules\":[]" "\"redaction_rules\":[\"luhn_card\"]" }}{{ else }}{{ .canonical_json }}{{ end }}`
+	}
+
+	stage.output {
+		source = "canonical_json"
+	}
+
+	stage.limit {
+		rate  = 2000
+		burst = 4000
+		drop  = false
+	}
+}
+
+loki.process "nginx" {
+	forward_to = [otelcol.receiver.loki.docker.receiver]
+
+	stage.label_keep {
+		values = ["container_role", "service_name", "nginx_stream"]
+	}
+
+	stage.decolorize { }
+
+	stage.replace {
+		expression = "([\\x00-\\x1F\\x7F])"
+		replace    = " "
+	}
+
+	stage.replace {
+		expression = "(eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})"
+		replace    = "[REDACTED_JWT]"
+	}
+
+	stage.replace {
+		expression = "(?i)(?:bearer|basic)[[:space:]]+([A-Za-z0-9._~+/=-]{8,})"
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = "[a-z][a-z0-9+.-]*://[^/:[:space:]\"']+:([^@[:space:]\"']+)@"
+		replace    = "[REDACTED]"
+	}
+
+	stage.replace {
+		expression = "[^/:[:space:]\"']+:([^@[:space:]\"']+)@tcp\\("
+		replace    = "[REDACTED]"
+	}
+
+	stage.drop {
+		longer_than         = "64KB"
+		drop_counter_reason = "oversized_log"
+	}
+
+	stage.drop {
+		expression          = "(?i)([\"']?(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement)[\"']?[[:space:]]*[:=])"
+		drop_counter_reason = "forbidden_secret_key"
+	}
+
+	stage.regex {
+		expression = `(?P<redaction_candidate>[0-9][0-9 -]{11,30}[0-9])`
+	}
+
+	stage.luhn {
+		replacement = "[REDACTED]"
+	}
+
+	stage.json {
+		expressions = {
+			event_time_input             = "event_time",
+			time_iso8601_input           = "time_iso8601",
+			host_input                   = "host",
+			method_input                 = "method",
+			request_method_input         = "request_method",
+			uri_input                    = "uri",
+			route_input                  = "route",
+			status_input                 = "status",
+			upstream_status_input        = "upstream_status",
+			request_time_input           = "request_time",
+			upstream_response_time_input = "upstream_response_time",
+			http_traceparent_input       = "http_traceparent",
+			request_id_input             = "request_id",
+			http_x_request_id_input      = "http_x_request_id",
+		}
+	}
+
+	stage.regex {
+		expression = `\[(?P<nginx_err_level>emerg|alert|crit|error|warn)\]`
+	}
+
+	stage.regex {
+		expression = `(?P<nginx_upstream_timeout>upstream timed out)|(?P<nginx_upstream_refused>Connection refused)|(?P<nginx_upstream_closed>upstream prematurely closed)`
+	}
+
+	stage.template {
+		source   = "event_time_candidate"
+		template = `{{ .event_time_input | default .time_iso8601_input }}`
+	}
+
+	stage.regex {
+		source     = "event_time_candidate"
+		expression = `^(?P<event_time_valid>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2}))$`
+	}
+
+	stage.template {
+		source   = "event_time"
+		template = `{{ .event_time_valid | default "1970-01-01T00:00:00Z" }}`
+	}
+
+	stage.timestamp {
+		source            = "event_time"
+		format            = "RFC3339Nano"
+		fallback_formats  = ["RFC3339"]
+		action_on_failure = "skip"
+	}
+
+	stage.template {
+		source   = "method_candidate"
+		template = `{{ .method_input | default .request_method_input }}`
+	}
+
+	stage.regex {
+		source     = "method_candidate"
+		expression = `^(?P<method_valid>GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)$`
+	}
+
+	stage.template {
+		source   = "route_candidate"
+		template = `{{ .route_input | default .uri_input }}`
+	}
+
+	stage.regex {
+		source     = "route_candidate"
+		expression = `^(?P<route_valid>/[A-Za-z0-9_{}:./-]{0,127})`
+	}
+
+	stage.regex {
+		source     = "status_input"
+		expression = `^(?P<status_valid>[1-5][0-9]{2})$`
+	}
+
+	stage.regex {
+		source     = "status_input"
+		expression = `^(?P<status_class_from_code>[1-5])[0-9]{2}$`
+	}
+
+	stage.regex {
+		source     = "upstream_status_input"
+		expression = `(?P<upstream_5xx>5[0-9]{2})`
+	}
+
+	stage.template {
+		source   = "status_class_valid"
+		template = `{{ if .status_class_from_code }}{{ .status_class_from_code }}xx{{ else if eq .nginx_stream "error" }}other{{ end }}`
+	}
+
+	stage.template {
+		source   = "duration_candidate"
+		template = `{{ .upstream_response_time_input | default .request_time_input }}`
+	}
+
+	stage.regex {
+		source     = "duration_candidate"
+		expression = `(?P<dur_sec>[0-9]{1,5})\.(?P<dur_ms>[0-9]{3})`
+	}
+
+	stage.template {
+		source   = "duration_joined"
+		template = `{{ if .dur_sec }}{{ .dur_sec }}{{ .dur_ms }}{{ end }}`
+	}
+
+	stage.regex {
+		source     = "duration_joined"
+		expression = `^0*(?P<duration_valid>[0-9]{1,9})$`
+	}
+
+	stage.regex {
+		source     = "http_traceparent_input"
+		expression = `^[0-9a-f]{2}-(?P<trace_valid>[0-9a-f]{32})-(?P<parent_span_valid>[0-9a-f]{16})-[0-9a-f]{2}$`
+	}
+
+	stage.template {
+		source   = "request_id_candidate"
+		template = `{{ .http_x_request_id_input | default .request_id_input }}`
+	}
+
+	stage.regex {
+		source     = "request_id_candidate"
+		expression = `^(?P<request_valid>[A-Za-z0-9._-]{1,64})$`
+	}
+
+	stage.regex {
+		source     = "host_input"
+		expression = `^(?P<host_valid>[A-Za-z0-9.-]{1,63})$`
+	}
+
+	stage.template {
+		source   = "event_type"
+		template = `{{ if eq .nginx_stream "error" }}nginx.error{{ else }}http.edge.completed{{ end }}`
+	}
+
+	stage.template {
+		source   = "severity"
+		template = `{{ if or (eq .nginx_err_level "emerg") (eq .nginx_err_level "alert") (eq .nginx_err_level "crit") (eq .nginx_err_level "error") (eq .status_class_valid "5xx") }}error{{ else if or (eq .nginx_err_level "warn") (eq .status_class_valid "4xx") }}warn{{ else }}info{{ end }}`
+	}
+
+	stage.template {
+		source   = "outcome"
+		template = `{{ if or (eq .status_class_valid "5xx") (eq .nginx_err_level "emerg") (eq .nginx_err_level "alert") (eq .nginx_err_level "crit") (eq .nginx_err_level "error") }}failure{{ else if eq .status_class_valid "4xx" }}rejected{{ else if eq .nginx_err_level "warn" }}degraded{{ else }}success{{ end }}`
+	}
+
+	stage.template {
+		source   = "error_code_valid"
+		template = `{{ if .nginx_upstream_timeout }}nginx_upstream_timeout{{ else if .nginx_upstream_refused }}nginx_upstream_refused{{ else if .nginx_upstream_closed }}nginx_upstream_closed{{ else if .upstream_5xx }}nginx_upstream_{{ .upstream_5xx }}{{ else if eq .status_class_valid "5xx" }}nginx_http_5xx{{ else if eq .nginx_stream "error" }}nginx_error{{ end }}`
+	}
+
+	stage.label_drop {
+		values = ["nginx_stream"]
+	}
+
+	stage.template {
+		source   = "redaction_applied"
+		template = `{{ if .redaction_candidate }}true{{ else }}false{{ end }}`
+	}
+
+	stage.template {
+		source   = "canonical_json"
+		template = `{"schema_version":1,"event_time":{{ .event_time | toJson }},"signal":"log","event_type":{{ .event_type | toJson }},"severity":{{ .severity | toJson }},"service_name":"ifritah-nginx","service_version":"unknown","deployment_environment":"unknown","component":"nginx","operation":{{ .event_type | toJson }},"outcome":{{ .outcome | toJson }},"error_code":{{ if .error_code_valid }}{{ .error_code_valid | toJson }}{{ else }}null{{ end }},"error_type":null,"request_id":{{ if .request_valid }}{{ .request_valid | toJson }}{{ else }}null{{ end }},"trace_id":{{ if .trace_valid }}{{ .trace_valid | toJson }}{{ else }}null{{ end }},"span_id":null,"parent_span_id":{{ if .parent_span_valid }}{{ .parent_span_valid | toJson }}{{ else }}null{{ end }},"origin_request_id":null,"origin_trace_id":null,"operation_id":null,"job_id":null,"tenant_scope":"control_plane","tenant_id":null,"company_id":null,"actor_id":null,"route":{{ if .route_valid }}{{ .route_valid | toJson }}{{ else }}null{{ end }},"method":{{ if .method_valid }}{{ .method_valid | toJson }}{{ else }}null{{ end }},"status_code":{{ if .status_valid }}{{ .status_valid }}{{ else }}null{{ end }},"status_class":{{ if .status_class_valid }}{{ .status_class_valid | toJson }}{{ else }}null{{ end }},"duration_ms":{{ if .duration_valid }}{{ .duration_valid }}{{ else }}null{{ end }},"dependency":"upstream","attempt":null,"retryable":null,"build_version":"unknown","build_commit":null,"image_digest":null,"image_channel":null,"scripts_revision":null,"deployment_stage":null,"script":null,"resource_type":{{ if .host_valid }}"nginx_vhost"{{ else }}null{{ end }},"resource_id":null,"resource_id_hashed":false,"redaction_applied":false,"redaction_rules":[]}`
+	}
+
+	stage.template {
+		source   = "canonical_json"
+		template = `{{ if .redaction_applied }}{{ .canonical_json | replace "\"redaction_applied\":false" "\"redaction_applied\":true" | replace "\"redaction_rules\":[]" "\"redaction_rules\":[\"luhn_card\"]" }}{{ else }}{{ .canonical_json }}{{ end }}`
+	}
+
+	stage.output {
+		source = "canonical_json"
+	}
+
+	stage.limit {
+		rate  = 2000
+		burst = 4000
+		drop  = false
 	}
 }
 
@@ -1509,6 +2324,10 @@ otelcol.processor.transform "tenant_identity" {
 		context    = "resource"
 		statements = [
 			`set(attributes["service.name"], "ifritah-tenant")`,
+			`delete_key(attributes, "tenant_id")`,
+			`delete_key(attributes, "tenant.id")`,
+			`delete_key(attributes, "tenant_scope")`,
+			`delete_key(attributes, "tenant")`,
 		]
 	}
 
@@ -1516,6 +2335,12 @@ otelcol.processor.transform "tenant_identity" {
 		context    = "log"
 		statements = [
 			`set(attributes["service_name"], "ifritah-tenant")`,
+			`delete_key(attributes, "tenant_id")`,
+			`delete_key(attributes, "tenant.id")`,
+			`delete_key(attributes, "tenant_scope")`,
+			`delete_key(attributes, "tenant")`,
+			`replace_pattern(body, "\"tenant_id\"\\s*:\\s*\"[^\"]*\"", "\"tenant_id\":null") where IsString(body)`,
+			`replace_pattern(body, "\"tenant_scope\"\\s*:\\s*\"[^\"]*\"", "\"tenant_scope\":\"unknown\"") where IsString(body)`,
 		]
 	}
 
@@ -1557,6 +2382,9 @@ otelcol.processor.transform "sanitize" {
 			`set(attributes["service_name"], resource.attributes["service.name"]) where resource.attributes["service.name"] != nil`,
 			`delete_matching_keys(attributes, "(?i).*(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement|message|raw|stacktrace).*")`,
 			`keep_keys(attributes, ["service_name", "request_id", "company_id", "actor_id", "operation_id", "job_id", "method", "route", "status_code", "duration_ms", "operation", "error_type", "db.system", "messaging.system", "resource_type", "resource_id"])`,
+			`replace_all_patterns(attributes, "value", "eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}", "[REDACTED_JWT]")`,
+			`replace_all_patterns(attributes, "value", "(?i)(bearer|basic)[[:space:]]+[A-Za-z0-9._~+/=-]{8,}", "$1 [REDACTED]")`,
+			`replace_all_patterns(attributes, "value", "([a-z][a-z0-9+.-]*://[^/:[:space:]\"']+:)[^@[:space:]\"']+(@)", "$1[REDACTED]$2")`,
 			`truncate_all(attributes, 256)`,
 		]
 	}
@@ -1577,7 +2405,7 @@ otelcol.processor.transform "sanitize" {
 		statements = [
 			`delete_matching_keys(attributes, "(?i).*(tenant|request|trace|span|actor|user|resource|digest|authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement|message|raw).*")`,
 			`set(attributes["service_name"], resource.attributes["service.name"]) where attributes["service_name"] == nil and resource.attributes["service.name"] != nil`,
-			`keep_keys(attributes, ["service_name", "deployment_environment", "dependency", "operation", "outcome", "method", "route", "status_class", "container_role", "host_role", "device", "interface", "mountpoint", "mode", "cpu"])`,
+			`keep_keys(attributes, ["service_name", "deployment_environment", "dependency", "operation", "outcome", "method", "route", "status_class", "container_role", "host_role", "device", "interface", "mountpoint", "mode", "cpu", "stream_name", "consumer_name", "state", "command", "event_name", "status", "endpoint", "status_code"])`,
 			`truncate_all(attributes, 64)`,
 		]
 	}
@@ -1596,12 +2424,13 @@ otelcol.processor.transform "sanitize" {
 	log_statements {
 		context    = "log"
 		statements = [
-			`replace_pattern(body, "(?s)^(.{0,1000}).*$", "$1[TRUNCATED]") where IsString(body) and Len(body) > 1000`,
+			`replace_pattern(body, "eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}", "[REDACTED_JWT]") where IsString(body)`,
+			`replace_pattern(body, "(?i)(bearer|basic)[[:space:]]+[A-Za-z0-9._~+/=-]{8,}", "$1 [REDACTED]") where IsString(body)`,
+			`replace_pattern(body, "([a-z][a-z0-9+.-]*://[^/:[:space:]\"']+:)[^@[:space:]\"']+(@)", "$1[REDACTED]$2") where IsString(body)`,
+			`replace_pattern(body, "(?i)(password|passwd|otp|cookie|authorization)([\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^\"',;\\s}]+", "$1$2[REDACTED]") where IsString(body)`,
 			`merge_maps(attributes, ParseJSON(body), "upsert") where IsString(body) and IsMatch(body, "^\\s*\\{")`,
+			`replace_pattern(body, "(?s)^(.{0,4096}).*$", "$1[TRUNCATED]") where IsString(body) and Len(body) > 4096`,
 			`delete_matching_keys(attributes, "(?i).*(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement|message|raw).*")`,
-			`delete_key(attributes, "tenant_id")`,
-			`delete_key(attributes, "tenant_scope")`,
-			`delete_key(attributes, "tenant")`,
 			`set(attributes["service_name"], resource.attributes["service.name"]) where resource.attributes["service.name"] != nil`,
 			`keep_keys(attributes, ["schema_version", "event_time", "signal", "event_type", "severity", "service_name", "service_version", "deployment_environment", "component", "operation", "outcome", "error_code", "error_type", "request_id", "trace_id", "span_id", "parent_span_id", "origin_request_id", "origin_trace_id", "operation_id", "job_id", "tenant_scope", "tenant_id", "company_id", "actor_id", "route", "method", "status_code", "status_class", "duration_ms", "dependency", "attempt", "retryable", "build_version", "build_commit", "image_digest", "image_channel", "scripts_revision", "deployment_stage", "script", "resource_type", "resource_id", "resource_id_hashed", "redaction_applied", "redaction_rules", "container_role"])`,
 			`truncate_all(attributes, 256)`,
@@ -1658,6 +2487,30 @@ prometheus.scrape "container_resources" {
 	forward_to = [otelcol.receiver.prometheus.direct.receiver]
 }
 
+// Opt-in NATS/JetStream exporter scrape (active only when --profile openobserve-nats is running).
+prometheus.scrape "nats_jetstream" {
+	job_name        = "openobserve-nats-jetstream"
+	scrape_interval = "15s"
+	scrape_timeout  = "5s"
+	body_size_limit = "2MiB"
+	sample_limit    = 2048
+	label_limit     = 16
+	targets         = discovery.relabel.nats_exporter_targets.output
+	forward_to      = [otelcol.receiver.prometheus.direct.receiver]
+}
+
+// Opt-in MySQL performance_schema/InnoDB exporter scrape (active only when --profile openobserve-mysql is running).
+prometheus.scrape "mysql_perf_schema" {
+	job_name        = "openobserve-mysql-perf-schema"
+	scrape_interval = "30s"
+	scrape_timeout  = "10s"
+	body_size_limit = "4MiB"
+	sample_limit    = 8192
+	label_limit     = 16
+	targets         = discovery.relabel.mysql_exporter_targets.output
+	forward_to      = [otelcol.receiver.prometheus.direct.receiver]
+}
+
 otelcol.receiver.prometheus "direct" {
 	output {
 		metrics = [otelcol.processor.filter.resource_metrics.input]
@@ -1710,7 +2563,7 @@ otelcol.processor.filter "backend_metrics" {
 
 	metrics {
 		metric = [
-			`not IsMatch(name, "^(ifritah_http_requests_total|ifritah_http_request_duration_seconds|up|scrape_duration_seconds|scrape_samples_scraped|scrape_samples_post_metric_relabeling|scrape_series_added|scrape_timeout_seconds)$")`,
+			`not IsMatch(name, "^(ifritah_http_requests_total|ifritah_http_request_duration_seconds|ifritah_http_requests_in_flight|ifritah_outbox_events_published_total|ifritah_outbox_events_failed_total|ifritah_outbox_events_dead_lettered_total|ifritah_outbox_drain_duration_seconds|ifritah_outbox_queue_depth|go_sql_max_open_connections|go_sql_open_connections|go_sql_in_use_connections|go_sql_idle_connections|go_sql_wait_count_total|go_sql_wait_duration_seconds_total|go_sql_max_idle_closed_total|go_sql_max_idle_time_closed_total|go_sql_max_lifetime_closed_total|zatca_bill_submissions_total|zatca_bill_submission_duration_seconds|zatca_onboarding_attempts_total|zatca_onboarding_duration_seconds|zatca_api_requests_total|zatca_api_request_duration_seconds|zatca_active_tenant_workers|zatca_active_branch_workers|up|scrape_duration_seconds|scrape_samples_scraped|scrape_samples_post_metric_relabeling|scrape_series_added|scrape_timeout_seconds)$")`,
 		]
 	}
 
@@ -1724,7 +2577,7 @@ otelcol.processor.filter "resource_metrics" {
 
 	metrics {
 		metric = [
-			`not IsMatch(name, "^(node_cpu_seconds_total|node_memory_MemTotal_bytes|node_memory_MemAvailable_bytes|node_memory_MemFree_bytes|node_memory_Buffers_bytes|node_memory_Cached_bytes|node_filesystem_avail_bytes|node_filesystem_free_bytes|node_filesystem_size_bytes|node_network_receive_bytes_total|node_network_transmit_bytes_total|node_network_up|ifritah_container_cpu_usage_ratio|ifritah_container_memory_working_set_bytes|ifritah_container_restarts_total|ifritah_container_network_receive_bytes_total|ifritah_container_network_transmit_bytes_total|ifritah_container_running|ifritah_container_count|ifritah_resource_exporter_up|ifritah_resource_exporter_allowlisted_containers|ifritah_resource_exporter_scrape_errors_total|ifritah_resource_exporter_last_success_timestamp_seconds|up|scrape_duration_seconds|scrape_samples_scraped|scrape_samples_post_metric_relabeling|scrape_series_added|scrape_timeout_seconds)$")`,
+			`not IsMatch(name, "^(node_cpu_seconds_total|node_memory_MemTotal_bytes|node_memory_MemAvailable_bytes|node_memory_MemFree_bytes|node_memory_Buffers_bytes|node_memory_Cached_bytes|node_filesystem_avail_bytes|node_filesystem_free_bytes|node_filesystem_size_bytes|node_network_receive_bytes_total|node_network_transmit_bytes_total|node_network_up|ifritah_container_cpu_usage_ratio|ifritah_container_memory_working_set_bytes|ifritah_container_restarts_total|ifritah_container_network_receive_bytes_total|ifritah_container_network_transmit_bytes_total|ifritah_container_running|ifritah_container_count|ifritah_container_oom_killed|ifritah_container_exited_nonzero|ifritah_container_oom_kills_total|ifritah_container_nonzero_exits_total|ifritah_resource_exporter_up|ifritah_resource_exporter_allowlisted_containers|ifritah_resource_exporter_scrape_errors_total|ifritah_resource_exporter_last_success_timestamp_seconds|gnatsd_varz_connections|gnatsd_varz_slow_consumers|gnatsd_varz_in_msgs|gnatsd_varz_out_msgs|gnatsd_varz_mem|gnatsd_varz_cpu|jetstream_server_total_streams|jetstream_server_total_consumers|jetstream_server_total_messages|jetstream_server_total_message_bytes|jetstream_stream_total_messages|jetstream_stream_total_bytes|jetstream_consumer_num_pending|jetstream_consumer_num_ack_pending|jetstream_consumer_num_redelivered|mysql_up|mysql_global_status_threads_connected|mysql_global_status_threads_running|mysql_global_status_slow_queries|mysql_global_status_questions|mysql_global_status_aborted_connects|mysql_global_status_innodb_row_lock_waits|mysql_global_status_innodb_row_lock_time|mysql_perf_schema_events_statements_sum_total|mysql_perf_schema_events_statements_sum_timer_wait|mysql_perf_schema_events_statements_sum_errors|mysql_perf_schema_events_statements_sum_warnings|mysql_perf_schema_events_waits_total|mysql_perf_schema_events_waits_seconds_total|mysql_info_schema_processlist_threads|up|scrape_duration_seconds|scrape_samples_scraped|scrape_samples_post_metric_relabeling|scrape_series_added|scrape_timeout_seconds)$")`,
 		]
 	}
 
@@ -1811,7 +2664,7 @@ otelcol.exporter.otlphttp "logs" {
 	sending_queue {
 		enabled       = true
 		num_consumers = 2
-		queue_size    = 40
+		queue_size    = 128
 	}
 
 	retry_on_failure {

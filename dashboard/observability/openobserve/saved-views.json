@@ -110,6 +110,64 @@
       "relative_time": "24h",
       "description": "Dedicated health-path heartbeat for the private telemetry gateway.",
       "query": "max by (signal) (ifritah_gateway_up)"
+    },
+    {
+      "view_name": "Ifritah - Container crashes and OOM kills",
+      "stream": "ifritah_logs_v1",
+      "stream_type": "logs",
+      "relative_time": "24h",
+      "description": "Persisted Docker OOM kills, non-zero exits, restart detections, and unhealthy transitions across auto-healing.",
+      "query": "SELECT event_time, tenant_id, service_name, event_type, resource_type, error_code, error_type, outcome FROM \"ifritah_logs_v1\" WHERE _timestamp >= now() - INTERVAL '24 hours' AND event_type IN ('container.oom_killed', 'container.exited_nonzero', 'container.restarted', 'container.unhealthy') ORDER BY _timestamp DESC LIMIT 200"
+    },
+    {
+      "view_name": "Ifritah - Edge 502 and 5xx responses",
+      "stream": "ifritah_logs_v1",
+      "stream_type": "logs",
+      "relative_time": "1h",
+      "description": "Host/Dokku Nginx edge 502/503/504 and 5xx failures with W3C trace correlation.",
+      "query": "SELECT event_time, request_id, trace_id, method, route, status_code, duration_ms, error_code, outcome FROM \"ifritah_logs_v1\" WHERE _timestamp >= now() - INTERVAL '1 hour' AND service_name = 'ifritah-nginx' AND (status_class = '5xx' OR event_type = 'nginx.error') ORDER BY _timestamp DESC LIMIT 200"
+    },
+    {
+      "view_name": "Ifritah - Slow transactions and traces",
+      "stream": "ifritah_traces_v1",
+      "stream_type": "traces",
+      "relative_time": "1h",
+      "description": "Slowest HTTP, SQL, and messaging trace spans above 1000 ms.",
+      "query": "SELECT event_time, trace_id, span_id, service_name, operation, route, duration_ms, status_code, error_type FROM \"ifritah_traces_v1\" WHERE _timestamp >= now() - INTERVAL '1 hour' AND duration_ms >= 1000 ORDER BY duration_ms DESC LIMIT 200"
+    },
+    {
+      "view_name": "Ifritah - ZATCA daemon errors",
+      "stream": "ifritah_logs_v1",
+      "stream_type": "logs",
+      "relative_time": "24h",
+      "description": "ZATCA daemon and NATS runtime errors, timeouts, and failures.",
+      "query": "SELECT event_time, tenant_id, service_name, event_type, severity, operation, error_code, error_type, trace_id, outcome FROM \"ifritah_logs_v1\" WHERE _timestamp >= now() - INTERVAL '24 hours' AND service_name IN ('ifritah-zatca-daemon', 'ifritah-nats') AND (severity IN ('error', 'fatal') OR outcome IN ('failure', 'timeout')) ORDER BY _timestamp DESC LIMIT 200"
+    },
+    {
+      "view_name": "Ifritah - Tenant transaction trace search",
+      "stream": "ifritah_logs_v1",
+      "stream_type": "logs",
+      "relative_time": "24h",
+      "description": "Replace TENANT_ID_VALUE with a normalized tenant_id to locate correlated transaction trace IDs.",
+      "query": "SELECT event_time, tenant_id, request_id, trace_id, service_name, route, status_code, duration_ms, error_code, outcome FROM \"ifritah_logs_v1\" WHERE _timestamp >= now() - INTERVAL '24 hours' AND tenant_id = 'TENANT_ID_VALUE' AND trace_id IS NOT NULL ORDER BY _timestamp DESC LIMIT 200"
+    },
+    {
+      "view_name": "Ifritah - NATS JetStream pending backlog",
+      "stream": "jetstream_consumer_num_pending",
+      "stream_type": "metrics",
+      "query_type": "promql",
+      "relative_time": "1h",
+      "description": "JetStream pending and ack-pending messages across ZATCA consumers.",
+      "query": "sum(jetstream_consumer_num_pending) + sum(jetstream_consumer_num_ack_pending)"
+    },
+    {
+      "view_name": "Ifritah - MySQL statement latency",
+      "stream": "mysql_perf_schema_events_statements_sum_timer_wait",
+      "stream_type": "metrics",
+      "query_type": "promql",
+      "relative_time": "1h",
+      "description": "Aggregate MySQL performance_schema statement timer wait per second.",
+      "query": "rate(mysql_perf_schema_events_statements_sum_timer_wait[5m])"
     }
   ]
 }

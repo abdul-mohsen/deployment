@@ -20,12 +20,75 @@ for file in "$alloy" "$gateway" "$resource" "$docker_filter" "$compose" "$gatewa
 done
 pass "OpenObserve pipeline files are present"
 
-for source in dashboard backend frontend; do
+for source in dashboard backend frontend platform; do
     grep -Fq "loki.source.docker \"${source}\"" "$alloy" \
         || fail "Docker log source is missing for ${source}"
     grep -Fq "discovery.relabel.${source}_allowlist.output" "$alloy" \
         || fail "Docker source is not connected to the ${source} allow-list"
 done
+grep -Fq 'ifritah-zatca-daemon' "$alloy" \
+    || fail "platform log discovery is missing zatca-daemon"
+grep -Fq 'ifritah-nats' "$alloy" \
+    || fail "platform log discovery is missing nats"
+grep -Fq 'ifritah-dokku' "$alloy" \
+    || fail "platform log discovery is missing dokku"
+grep -Fq 'local.file_match "nginx_logs"' "$alloy" \
+    || fail "Nginx file_match collector is missing"
+grep -Fq 'loki.source.file "nginx"' "$alloy" \
+    || fail "Nginx log source is missing"
+[ -f "dashboard/observability/openobserve/nginx-json-logging.conf.example" ] \
+    || fail "Nginx JSON log format example snippet is missing"
+grep -Fq 'OBS_NGINX_LOG_DIR' "$compose" \
+    || fail "opt-in Nginx log directory mount is missing"
+grep -Fq 'ifritah_container_oom_kills_total' "$resource" \
+    || fail "resource exporter OOM kill counter is missing"
+grep -Fq 'ifritah_container_nonzero_exits_total' "$resource" \
+    || fail "resource exporter non-zero exit counter is missing"
+grep -Fq '[REDACTED_JWT]' "$alloy" \
+    || fail "Alloy JWT redaction stage is missing"
+if [ "$(grep -Fc 'expression = "(eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})"' "$alloy")" -lt 5 ]; then
+    fail "Alloy JWT stage.replace regex must use a capturing group in all 5 loki.process pipelines"
+fi
+if grep -Fq 'stage.docker' "$alloy"; then
+    fail "loki.process pipelines must not use stage.docker on raw docker/file lines"
+fi
+if grep -Eq 'source[[:space:]]*=[[:space:]]*"output"' "$alloy"; then
+    fail "loki.process stages must parse e.Line directly rather than unset output key"
+fi
+grep -Fq 'replace_all_patterns' "$alloy" \
+    || fail "OTLP span secret redaction is missing"
+grep -Fq 'prometheus.scrape "zatca_daemon"' "$alloy" \
+    || fail "ZATCA daemon /metrics scrape is missing"
+for label_key in consumer_name command event_name status endpoint status_code; do
+    grep -Fq "\"${label_key}\"" "$alloy" \
+        || fail "Alloy metric datapoint keep_keys missing required label: ${label_key}"
+done
+grep -Fq 'sample_limit    = 8192' "$alloy" \
+    || fail "MySQL scrape sample_limit is not raised for multi-tenant deployments"
+grep -Fq -- '--no-collect.global_variables' "$compose" \
+    || fail "mysql-exporter does not disable high-cardinality global_variables collector"
+grep -Fq -- '--no-collect.slave_status' "$compose" \
+    || fail "mysql-exporter does not disable unused slave_status collector"
+grep -Fq -- '--no-collect.perf_schema.tablelocks' "$compose" \
+    || fail "mysql-exporter does not disable tablelocks collector"
+python3 - "$alloy" <<'PY'
+import re, sys
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+ti = re.search(r'otelcol\.processor\.transform "tenant_identity"\s*\{(.*?)\n\}', text, re.S)
+assert ti and 'delete_key(attributes, "tenant_id")' in ti.group(1), "tenant_identity must strip untrusted tenant_id"
+san = re.search(r'otelcol\.processor\.transform "sanitize"\s*\{(.*?)\n\}', text, re.S)
+assert san, "missing sanitize transform"
+san_body = san.group(1)
+assert 'delete_key(attributes, "tenant_id")' not in san_body, "sanitize must not strip trusted Docker tenant_id"
+parse_idx = san_body.index('merge_maps(attributes, ParseJSON(body), "upsert")')
+trunc_idx = san_body.index('Len(body) > 4096')
+assert parse_idx < trunc_idx, "ParseJSON(body) must run before body truncation"
+PY
+if grep -Fq 'drop  = true' "$alloy"; then
+    fail "Alloy loki.process limit stage drops application/error logs"
+fi
 grep -Fq 'com_ifritah_observability' "$alloy" \
     || fail "dashboard label allow-list is missing"
 if [ "$(grep -Fc 'values = ["com.dokku.app-name"]' "$alloy")" -lt 2 ]; then
@@ -158,12 +221,26 @@ grep -Fq 'containers/[A-Za-z0-9_.-]+/logs' "$docker_filter" \
     || fail "filtered Docker API does not allow logs"
 grep -Fq 'containers/[A-Za-z0-9_.-]+/(?:json|stats)' "$docker_filter" \
     || fail "filtered Docker API does not allow inspect/stats"
+grep -Fq '_ping|version|info' "$docker_filter" \
+    || fail "filtered Docker API does not allow read-only info for Dozzle"
+grep -Fq 'events$' "$docker_filter" \
+    || fail "filtered Docker API does not allow read-only container events"
 grep -Fq 'networks(?:/[A-Za-z0-9_.-]+)?' "$docker_filter" \
     || fail "filtered Docker API does not allow read-only network discovery"
 grep -Fq 'if ($request_method != GET)' "$docker_filter" \
     || fail "filtered Docker API is not read-only"
 grep -Fq 'NETWORKS: "1"' "$compose" \
     || fail "Docker socket proxy does not allow read-only network discovery"
+grep -Fq 'EVENTS: "1"' "$compose" \
+    || fail "Docker socket proxy does not allow read-only container events"
+grep -Fq 'INFO: "1"' "$compose" \
+    || fail "Docker socket proxy does not allow read-only engine info"
+grep -Fq 'POST: "0"' "$compose" \
+    || fail "Docker socket proxy must keep POST disabled"
+grep -Fq 'prometheus.scrape "nats_jetstream"' "$alloy" \
+    || fail "NATS JetStream metrics scrape is missing"
+grep -Fq 'prometheus.scrape "mysql_perf_schema"' "$alloy" \
+    || fail "MySQL performance_schema metrics scrape is missing"
 grep -Fq 'docker.sock:/var/run/docker.sock:ro' "$compose" \
     || fail "Docker socket is not mounted read-only at the proxy boundary"
 grep -Fq 'The image entrypoint generates HAProxy config' "$compose" \
@@ -231,8 +308,11 @@ fi
 for image in \
     'tecnativa/docker-socket-proxy:0.1.2@sha256:' \
     'nginx:1.27.1-alpine@sha256:' \
+    'amir20/dozzle:v11.6.0@sha256:' \
     'grafana/alloy:v1.19.2@sha256:' \
-    'quay.io/prometheus/node-exporter:v1.8.2@sha256:'; do
+    'quay.io/prometheus/node-exporter:v1.8.2@sha256:' \
+    'natsio/prometheus-nats-exporter:0.20.3@sha256:' \
+    'prom/mysqld-exporter:v0.21.0@sha256:'; do
     grep -Fq "image: ${image}" "$compose" \
         || fail "OpenObserve image is not pinned immutably: ${image}"
 done

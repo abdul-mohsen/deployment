@@ -2429,7 +2429,7 @@ otelcol.processor.transform "sanitize" {
 			`replace_pattern(body, "([a-z][a-z0-9+.-]*://[^/:[:space:]\"']+:)[^@[:space:]\"']+(@)", "$1[REDACTED]$2") where IsString(body)`,
 			`replace_pattern(body, "(?i)(password|passwd|otp|cookie|authorization)([\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^\"',;\\s}]+", "$1$2[REDACTED]") where IsString(body)`,
 			`merge_maps(attributes, ParseJSON(body), "upsert") where IsString(body) and IsMatch(body, "^\\s*\\{")`,
-			`replace_pattern(body, "(?s)^(.{0,4096}).*$", "$1[TRUNCATED]") where IsString(body) and Len(body) > 4096`,
+			`replace_pattern(body, "(?s)^(.{0,1000}.{0,1000}.{0,1000}.{0,1000}).*$", "$1[TRUNCATED]") where IsString(body) and Len(body) > 4000`,
 			`delete_matching_keys(attributes, "(?i).*(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement|message|raw).*")`,
 			`set(attributes["service_name"], resource.attributes["service.name"]) where resource.attributes["service.name"] != nil`,
 			`keep_keys(attributes, ["schema_version", "event_time", "signal", "event_type", "severity", "service_name", "service_version", "deployment_environment", "component", "operation", "outcome", "error_code", "error_type", "request_id", "trace_id", "span_id", "parent_span_id", "origin_request_id", "origin_trace_id", "operation_id", "job_id", "tenant_scope", "tenant_id", "company_id", "actor_id", "route", "method", "status_code", "status_class", "duration_ms", "dependency", "attempt", "retryable", "build_version", "build_commit", "image_digest", "image_channel", "scripts_revision", "deployment_stage", "script", "resource_type", "resource_id", "resource_id_hashed", "redaction_applied", "redaction_rules", "container_role"])`,

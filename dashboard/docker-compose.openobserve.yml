@@ -101,6 +101,7 @@ services:
       DOZZLE_ENABLE_ACTIONS: "false"
       DOZZLE_ENABLE_SHELL: "false"
       DOZZLE_BASE: ${OBS_DOZZLE_BASE:-/}
+      GOMEMLIMIT: ${OBS_DOZZLE_GOMEMLIMIT:-400MiB}
     ports:
       - "${OBS_DOZZLE_BIND:-127.0.0.1}:${OBS_DOZZLE_PORT:-8089}:8080"
     expose: ["8080"]
@@ -109,9 +110,9 @@ services:
     tmpfs:
       - /tmp
       - /data
-    mem_limit: ${OBS_DOZZLE_MEMORY_LIMIT:-128m}
-    cpus: "${OBS_DOZZLE_CPUS:-0.25}"
-    pids_limit: ${OBS_DOZZLE_PIDS_LIMIT:-64}
+    mem_limit: ${OBS_DOZZLE_MEMORY_LIMIT:-512m}
+    cpus: "${OBS_DOZZLE_CPUS:-0.50}"
+    pids_limit: ${OBS_DOZZLE_PIDS_LIMIT:-256}
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     healthcheck:

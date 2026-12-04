@@ -83,8 +83,12 @@ assert san, "missing sanitize transform"
 san_body = san.group(1)
 assert 'delete_key(attributes, "tenant_id")' not in san_body, "sanitize must not strip trusted Docker tenant_id"
 parse_idx = san_body.index('merge_maps(attributes, ParseJSON(body), "upsert")')
-trunc_idx = san_body.index('Len(body) > 4096')
+trunc_idx = san_body.index('Len(body) > 4000')
 assert parse_idx < trunc_idx, "ParseJSON(body) must run before body truncation"
+import re
+for m in re.finditer(r'\{(\d+)(?:,(\d+))?\}', text):
+    hi = int(m.group(2) or m.group(1))
+    assert hi <= 1000, f"Go RE2 rejects repeat count > 1000 in config.alloy: {m.group(0)}"
 PY
 if grep -Fq 'drop  = true' "$alloy"; then
     fail "Alloy loki.process limit stage drops application/error logs"

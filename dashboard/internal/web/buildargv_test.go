@@ -691,3 +691,88 @@ func TestHandleScriptPagePrefillsQueryParametersAndPreservesCheckboxPrefill(t *t
 		}
 	})
 }
+
+func TestBuildArgv_LogsZATCADaemon_ValidCombinations(t *testing.T) {
+	sc := scripts.Find("logs-zatca-daemon.sh")
+	if sc == nil {
+		t.Fatal("logs-zatca-daemon.sh not in catalog")
+	}
+
+	tests := []struct {
+		name string
+		form url.Values
+		want []string
+	}{
+		{
+			name: "defaults emit bounded tail 200",
+			form: url.Values{},
+			want: []string{"--tail", "200"},
+		},
+		{
+			name: "all flags populated",
+			form: url.Values{
+				"tail":        {"500"},
+				"since":       {"1h30m"},
+				"grep":        {"submission"},
+				"timestamps":  {"1"},
+				"with_health": {"1"},
+			},
+			want: []string{"--tail", "500", "--since", "1h30m", "--grep", "submission", "--timestamps", "--with-health"},
+		},
+		{
+			name: "rfc3339 since timestamp",
+			form: url.Values{
+				"tail":  {"50"},
+				"since": {"2026-12-05T10:00:00Z"},
+			},
+			want: []string{"--tail", "50", "--since", "2026-12-05T10:00:00Z"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := buildArgv(sc, tt.form)
+			if err != nil {
+				t.Fatalf("buildArgv() error = %v", err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("buildArgv() = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildArgv_LogsZATCADaemon_RejectsInvalidInputs(t *testing.T) {
+	sc := scripts.Find("logs-zatca-daemon.sh")
+	if sc == nil {
+		t.Fatal("logs-zatca-daemon.sh not in catalog")
+	}
+
+	tests := []struct {
+		name string
+		form url.Values
+		want string
+	}{
+		{name: "tail zero", form: url.Values{"tail": {"0"}}, want: "Tail lines must be an integer between 1 and 5000"},
+		{name: "tail over max", form: url.Values{"tail": {"5001"}}, want: "Tail lines must be an integer between 1 and 5000"},
+		{name: "tail non-numeric", form: url.Values{"tail": {"all"}}, want: "Tail lines must be an integer between 1 and 5000"},
+		{name: "tail signed", form: url.Values{"tail": {"+50"}}, want: "Tail lines must be an integer between 1 and 5000"},
+		{name: "since invalid", form: url.Values{"since": {"--follow"}}, want: "Since must be a relative duration"},
+		{name: "since zero duration", form: url.Values{"since": {"0h"}}, want: "Since must be a relative duration"},
+		{name: "since bad date", form: url.Values{"since": {"2026-99-99T00:00:00Z"}}, want: "Since must be a relative duration"},
+		{name: "grep too long", form: url.Values{"grep": {strings.Repeat("a", 201)}}, want: "Filter text must be 200 characters or fewer"},
+		{name: "grep with newline", form: url.Values{"grep": {"foo\nbar"}}, want: "Filter text must be 200 characters or fewer"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := buildArgv(sc, tt.form)
+			if err == nil {
+				t.Fatalf("expected error %q, got nil", tt.want)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tt.want)
+			}
+		})
+	}
+}

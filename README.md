@@ -70,6 +70,7 @@ scripts/                    # ops automation (run on the server)
   set-tenant-image.sh       # pin a tenant to a specific image
   list-tenants.sh
   tail-logs.sh
+  logs-zatca-daemon.sh        # read-only, secret-redacted ZATCA daemon logs
   backup-tenant.sh
   cleanup-old-files.sh
   webhook-server.sh         # optional: instant dev deploy on push
@@ -314,6 +315,30 @@ sidecar runner stages `dashboard/docker-compose*.yml` into
 container. Ensure the runner image provides `python3` for `--nats-only` (and
 post-sync verification) and a `mysql` CLI for `--db-only`.
 
+### Viewing ZATCA daemon logs
+
+Read secret-redacted ZATCA daemon container logs without direct `docker logs`
+exposure using `scripts/logs-zatca-daemon.sh` (also available in the Dashboard
+UI as **ZATCA daemon logs** under Read-only / status):
+
+```bash
+sudo bash ./scripts/deployctl.sh --config /secure/path/config.env zatca logs --tail 200 --with-health
+sudo bash ./scripts/deployctl.sh --config /secure/path/config.env zatca logs --since 1h --grep error --timestamps
+# CLI streaming follow mode:
+sudo bash ./scripts/logs-zatca-daemon.sh --config /secure/path/config.env --follow
+```
+
+Aliases `setup zatca-logs` and `stack zatca-logs` dispatch to the same script.
+Flags are strictly bounded (`--tail 1..5000`, validated `--since` duration or
+RFC3339 timestamp, fixed-string post-redaction `--grep` up to 200 chars), all
+configured ZATCA/NATS/DB/SMTP/OTLP secrets are redacted before display or
+filtering, and `--with-health` prints container status plus a redacted
+`/healthz` readiness summary without exposing `ZATCA_MONITOR_PASSWORD` in
+process arguments. The container healthcheck in
+`dashboard/docker-compose.zatca.yml` uses an Alpine BusyBox-compatible Basic
+Auth `Authorization` header (`--header="Authorization: Basic ..."`) instead of
+GNU-only `wget --user/--password` flags.
+
 ### Syncing drifted backend NATS credentials across tenants
 
 If `verify-zatca-environment.sh --nats-only` reports Dokku or running-container
@@ -525,7 +550,12 @@ collects allow-listed logs from the dashboard, tenant apps, platform services
 (`zatca-daemon`, `nats`, `dokku`), container crash/OOM lifecycle events, and
 optional host Nginx JSON logs (`OBS_NGINX_LOG_DIR`), with optional NATS
 JetStream (`--profile openobserve-nats`) and MySQL `performance_schema`
-(`--profile openobserve-mysql`) exporters. Tenant application and ZATCA daemon
+(`--profile openobserve-mysql`) exporters. The OpenObserve Alloy pipeline
+preserves trusted container `service_name` values (without overwriting them
+with `otel-collector`), forwards bounded canonical log/trace correlation fields
+(`actor_id`, `user_role`, `branch_id`, `erp_doc_type`, `erp_doc_id`, `pos_id`,
+`bill_request_id`, `db_name`), and scopes secret-key drops to real credential
+keys so normal diagnostic logs are not dropped. Tenant application and ZATCA daemon
 trace wiring remain off by default and are enabled only with
 `OPENOBSERVE_TENANT_TELEMETRY_ENABLED=true`; the scripts attach apps to the
 fixed internal network and configure private OTLP traces without copying

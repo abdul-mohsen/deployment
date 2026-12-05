@@ -48,7 +48,12 @@ Areas:
   stack verify [flags]               Run full verbose ZATCA/environment setup verification
   stack verify-nats [flags]          Direct NATS & deployed container verification (no MySQL)
   stack rebuild-zatca-daemon [flags] Rebuild and recreate the ZATCA daemon image
-  setup all|dokku|nats|verify|dev-tenant Bootstrap or verify server pieces
+  stack zatca-logs [flags]           View redacted ZATCA daemon container logs
+  zatca logs [flags]                 View redacted ZATCA daemon container logs (alias: setup zatca-logs)
+  zatca health [flags]               Check ZATCA daemon readiness and JetStream backlog
+  zatca reload [flags]               Refresh ZATCA daemon startup-loaded tenant map
+  zatca setup [flags]                Start/reconcile the optional ZATCA daemon
+  setup all|dokku|nats|verify|zatca-logs|dev-tenant Bootstrap or verify server pieces
   verify [flags]                     Shortcut for full ZATCA/environment setup verification
   nats verify [flags]                Direct NATS, JetStream, onboarding & deployed container NATS check
   nats sync [flags]                  Sync backend NATS wiring/credentials and restart affected backends
@@ -81,7 +86,7 @@ need_arg() {
 
 script_accepts_config() {
     case "$1" in
-        auto-pull.sh|backup-tenant.sh|cleanup-broken-tenant.sh|create-tenant.sh|deploy-all.sh|health-zatca-daemon.sh|init-tenant-db.sh|list-tenants.sh|manage-backups.sh|migrate-zatca-master.sh|migration-status.sh|rebuild-zatca-daemon.sh|remove-tenant.sh|reload-zatca-daemon.sh|restore-tenant.sh|restart-stack.sh|rollback-tenant.sh|set-tenant-image.sh|setup-dev-tenant.sh|setup-nats.sh|setup-zatca-daemon.sh|setup.sh|status.sh|sync-tenant-nats.sh|update-tenant.sh|verify-zatca-environment.sh|webhook-server.sh)
+        auto-pull.sh|backup-tenant.sh|cleanup-broken-tenant.sh|create-tenant.sh|deploy-all.sh|health-zatca-daemon.sh|init-tenant-db.sh|list-tenants.sh|logs-zatca-daemon.sh|manage-backups.sh|migrate-zatca-master.sh|migration-status.sh|rebuild-zatca-daemon.sh|remove-tenant.sh|reload-zatca-daemon.sh|restore-tenant.sh|restart-stack.sh|rollback-tenant.sh|set-tenant-image.sh|setup-dev-tenant.sh|setup-nats.sh|setup-zatca-daemon.sh|setup.sh|status.sh|sync-tenant-nats.sh|update-tenant.sh|verify-zatca-environment.sh|webhook-server.sh)
             return 0
             ;;
         *)
@@ -256,7 +261,22 @@ stack_cmd() {
         verify|verify-zatca|zatca-verify) run_script verify-zatca-environment.sh "$@" ;;
         verify-nats|nats-verify) run_script verify-zatca-environment.sh --nats-only "$@" ;;
         rebuild-zatca-daemon|refresh-zatca-daemon) run_script rebuild-zatca-daemon.sh "$@" ;;
+        zatca-logs|logs-zatca-daemon) run_script logs-zatca-daemon.sh "$@" ;;
         *) die "unknown stack command: $verb" ;;
+    esac
+}
+
+zatca_cmd() {
+    local verb="${1:-logs}"
+    shift || true
+    case "$verb" in
+        logs|log) run_script logs-zatca-daemon.sh "$@" ;;
+        health|status) run_script health-zatca-daemon.sh "$@" ;;
+        reload) run_script reload-zatca-daemon.sh "$@" ;;
+        setup|daemon) run_script setup-zatca-daemon.sh "$@" ;;
+        rebuild|refresh) run_script rebuild-zatca-daemon.sh "$@" ;;
+        verify) run_script verify-zatca-environment.sh "$@" ;;
+        *) die "unknown zatca command: $verb" ;;
     esac
 }
 
@@ -284,6 +304,7 @@ setup_cmd() {
         verify|zatca-verify) run_script verify-zatca-environment.sh "$@" ;;
         zatca-daemon|zatca) run_script setup-zatca-daemon.sh "$@" ;;
         zatca-health|health) run_script health-zatca-daemon.sh "$@" ;;
+        zatca-logs|logs-zatca-daemon) run_script logs-zatca-daemon.sh "$@" ;;
         zatca-reload|reload) run_script reload-zatca-daemon.sh "$@" ;;
         dev-tenant|tenant) run_script setup-dev-tenant.sh "$@" ;;
         *) die "unknown setup target: $target" ;;
@@ -396,6 +417,7 @@ case "$cmd" in
     tenant) tenant_cmd "$@" ;;
     fleet) fleet_cmd "$@" ;;
     stack) stack_cmd "$@" ;;
+    zatca) zatca_cmd "$@" ;;
     setup) setup_cmd "$@" ;;
     verify|verify-zatca|zatca-verify) run_script verify-zatca-environment.sh "$@" ;;
     nats) nats_cmd "$@" ;;

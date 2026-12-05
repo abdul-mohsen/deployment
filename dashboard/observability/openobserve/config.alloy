@@ -449,7 +449,7 @@ loki.process "backend" {
 	}
 
 	stage.drop {
-		expression          = "(?i)([\"']?(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement)[\"']?[[:space:]]*[:=])"
+		expression          = "(?i)(?:^|[^A-Za-z0-9])[\"']?(authorization|cookie|credential|password|passwd|secret|private_key|api_key|access_token|refresh_token|otp)[\"']?[[:space:]]*[:=]"
 		drop_counter_reason = "forbidden_secret_key"
 	}
 
@@ -492,6 +492,12 @@ loki.process "backend" {
 			company_id_input             = "company_id",
 			actor_id_input               = "actor_id",
 			user_id_input                = "user_id",
+			user_role_input              = "user_role",
+			branch_id_input              = "branch_id",
+			erp_doc_type_input           = "erp_doc_type",
+			entity_type_input            = "entity_type",
+			erp_doc_id_input             = "erp_doc_id",
+			entity_id_input              = "entity_id",
 			route_input                  = "route",
 			method_input                 = "method",
 			status_input                 = "status",
@@ -797,13 +803,48 @@ loki.process "backend" {
 	}
 
 	stage.template {
+		source   = "user_role_candidate"
+		template = `{{ ToLower (.user_role_input | default "") }}`
+	}
+
+	stage.regex {
+		source     = "user_role_candidate"
+		expression = `^(?P<user_role_valid>[a-z0-9_.-]{1,32})$`
+	}
+
+	stage.regex {
+		source     = "branch_id_input"
+		expression = `^(?P<branch_id_valid>[0-9]{1,20})$`
+	}
+
+	stage.template {
+		source   = "erp_doc_type_candidate"
+		template = `{{ ToLower (.erp_doc_type_input | default .entity_type_input | default "") }}`
+	}
+
+	stage.regex {
+		source     = "erp_doc_type_candidate"
+		expression = `^(?P<erp_doc_type_valid>[a-z0-9_.-]{1,64})$`
+	}
+
+	stage.template {
+		source   = "erp_doc_id_candidate"
+		template = `{{ .erp_doc_id_input | default .entity_id_input }}`
+	}
+
+	stage.regex {
+		source     = "erp_doc_id_candidate"
+		expression = `^(?P<erp_doc_id_valid>[A-Za-z0-9._:-]{1,128})$`
+	}
+
+	stage.template {
 		source   = "redaction_applied"
 		template = `{{ if .redaction_candidate }}true{{ else }}false{{ end }}`
 	}
 
 	stage.template {
 		source   = "canonical_json"
-		template = `{"schema_version":1,"event_time":{{ .event_time | toJson }},"signal":"log","event_type":{{ if .event_type_valid }}{{ .event_type_valid | toJson }}{{ else }}"runtime.lifecycle"{{ end }},"severity":{{ .severity | toJson }},"service_name":{{ .service_name | toJson }},"service_version":{{ .service_version | toJson }},"deployment_environment":{{ .deployment_environment | toJson }},"component":{{ if .component_valid }}{{ .component_valid | toJson }}{{ else }}"unknown"{{ end }},"operation":{{ if .operation_valid }}{{ .operation_valid | toJson }}{{ else }}"unknown"{{ end }},"outcome":{{ .outcome | toJson }},"error_code":{{ if .error_code_valid }}{{ .error_code_valid | toJson }}{{ else }}null{{ end }},"error_type":{{ if .error_type_valid }}{{ .error_type_valid | toJson }}{{ else }}null{{ end }},"request_id":{{ if .request_valid }}{{ .request_valid | toJson }}{{ else }}null{{ end }},"trace_id":{{ if .trace_valid }}{{ .trace_valid | toJson }}{{ else }}null{{ end }},"span_id":{{ if .span_valid }}{{ .span_valid | toJson }}{{ else }}null{{ end }},"parent_span_id":{{ if .parent_span_valid }}{{ .parent_span_valid | toJson }}{{ else }}null{{ end }},"origin_request_id":{{ if .origin_request_valid }}{{ .origin_request_valid | toJson }}{{ else }}null{{ end }},"origin_trace_id":{{ if .origin_trace_valid }}{{ .origin_trace_valid | toJson }}{{ else }}null{{ end }},"operation_id":{{ if .operation_id_valid }}{{ .operation_id_valid | toJson }}{{ else }}null{{ end }},"job_id":{{ if .job_valid }}{{ .job_valid | toJson }}{{ else }}null{{ end }},"tenant_scope":{{ if .tenant_valid }}"tenant"{{ else if .script_valid }}"control_plane"{{ else }}"unknown"{{ end }},"tenant_id":{{ if .tenant_valid }}{{ .tenant_valid | toJson }}{{ else }}null{{ end }},"company_id":{{ if .company_valid }}{{ .company_valid | toJson }}{{ else }}null{{ end }},"actor_id":{{ if .actor_valid }}{{ .actor_valid | toJson }}{{ else if .actor_fallback_valid }}{{ .actor_fallback_valid | toJson }}{{ else }}null{{ end }},"route":{{ if .route_valid }}{{ .route_valid | toJson }}{{ else }}null{{ end }},"method":{{ if .method_valid }}{{ .method_valid | toJson }}{{ else }}null{{ end }},"status_code":{{ if .status_valid }}{{ .status_valid }}{{ else }}null{{ end }},"status_class":{{ if .status_class_valid }}{{ .status_class_valid | toJson }}{{ else }}null{{ end }},"duration_ms":{{ if .duration_valid }}{{ .duration_valid }}{{ else }}null{{ end }},"dependency":{{ if .dependency_valid }}{{ .dependency_valid | toJson }}{{ else }}null{{ end }},"attempt":{{ if .attempt_valid }}{{ .attempt_valid }}{{ else }}null{{ end }},"retryable":{{ if .retryable_valid }}{{ .retryable_valid }}{{ else }}null{{ end }},"build_version":{{ .service_version | toJson }},"build_commit":{{ if .build_commit_valid }}{{ .build_commit_valid | toJson }}{{ else }}null{{ end }},"image_digest":{{ if .image_digest_valid }}{{ .image_digest_valid | toJson }}{{ else }}null{{ end }},"image_channel":{{ if .image_channel_valid }}{{ .image_channel_valid | toJson }}{{ else }}null{{ end }},"scripts_revision":{{ if .scripts_revision_valid }}{{ .scripts_revision_valid | toJson }}{{ else }}null{{ end }},"deployment_stage":{{ if .deployment_stage_valid }}{{ .deployment_stage_valid | toJson }}{{ else }}null{{ end }},"script":{{ if .script_valid }}{{ .script_valid | toJson }}{{ else }}null{{ end }},"resource_type":{{ if .resource_type_valid }}{{ .resource_type_valid | toJson }}{{ else }}null{{ end }},"resource_id":{{ if and .resource_id_valid .resource_id_hashed_valid }}{{ .resource_id_valid | toJson }}{{ else }}null{{ end }},"resource_id_hashed":{{ if .resource_id_hashed_valid }}{{ .resource_id_hashed_valid }}{{ else }}false{{ end }},"redaction_applied":false,"redaction_rules":[]}`
+		template = `{"schema_version":1,"event_time":{{ .event_time | toJson }},"signal":"log","event_type":{{ if .event_type_valid }}{{ .event_type_valid | toJson }}{{ else }}"runtime.lifecycle"{{ end }},"severity":{{ .severity | toJson }},"service_name":{{ .service_name | toJson }},"service_version":{{ .service_version | toJson }},"deployment_environment":{{ .deployment_environment | toJson }},"component":{{ if .component_valid }}{{ .component_valid | toJson }}{{ else }}"unknown"{{ end }},"operation":{{ if .operation_valid }}{{ .operation_valid | toJson }}{{ else }}"unknown"{{ end }},"outcome":{{ .outcome | toJson }},"error_code":{{ if .error_code_valid }}{{ .error_code_valid | toJson }}{{ else }}null{{ end }},"error_type":{{ if .error_type_valid }}{{ .error_type_valid | toJson }}{{ else }}null{{ end }},"request_id":{{ if .request_valid }}{{ .request_valid | toJson }}{{ else }}null{{ end }},"trace_id":{{ if .trace_valid }}{{ .trace_valid | toJson }}{{ else }}null{{ end }},"span_id":{{ if .span_valid }}{{ .span_valid | toJson }}{{ else }}null{{ end }},"parent_span_id":{{ if .parent_span_valid }}{{ .parent_span_valid | toJson }}{{ else }}null{{ end }},"origin_request_id":{{ if .origin_request_valid }}{{ .origin_request_valid | toJson }}{{ else }}null{{ end }},"origin_trace_id":{{ if .origin_trace_valid }}{{ .origin_trace_valid | toJson }}{{ else }}null{{ end }},"operation_id":{{ if .operation_id_valid }}{{ .operation_id_valid | toJson }}{{ else }}null{{ end }},"job_id":{{ if .job_valid }}{{ .job_valid | toJson }}{{ else }}null{{ end }},"tenant_scope":{{ if .tenant_valid }}"tenant"{{ else if .script_valid }}"control_plane"{{ else }}"unknown"{{ end }},"tenant_id":{{ if .tenant_valid }}{{ .tenant_valid | toJson }}{{ else }}null{{ end }},"company_id":{{ if .company_valid }}{{ .company_valid | toJson }}{{ else }}null{{ end }},"actor_id":{{ if .actor_valid }}{{ .actor_valid | toJson }}{{ else if .actor_fallback_valid }}{{ .actor_fallback_valid | toJson }}{{ else }}null{{ end }},"user_role":{{ if .user_role_valid }}{{ .user_role_valid | toJson }}{{ else }}null{{ end }},"branch_id":{{ if .branch_id_valid }}{{ .branch_id_valid | toJson }}{{ else }}null{{ end }},"erp_doc_type":{{ if .erp_doc_type_valid }}{{ .erp_doc_type_valid | toJson }}{{ else }}null{{ end }},"erp_doc_id":{{ if .erp_doc_id_valid }}{{ .erp_doc_id_valid | toJson }}{{ else }}null{{ end }},"route":{{ if .route_valid }}{{ .route_valid | toJson }}{{ else }}null{{ end }},"method":{{ if .method_valid }}{{ .method_valid | toJson }}{{ else }}null{{ end }},"status_code":{{ if .status_valid }}{{ .status_valid }}{{ else }}null{{ end }},"status_class":{{ if .status_class_valid }}{{ .status_class_valid | toJson }}{{ else }}null{{ end }},"duration_ms":{{ if .duration_valid }}{{ .duration_valid }}{{ else }}null{{ end }},"dependency":{{ if .dependency_valid }}{{ .dependency_valid | toJson }}{{ else }}null{{ end }},"attempt":{{ if .attempt_valid }}{{ .attempt_valid }}{{ else }}null{{ end }},"retryable":{{ if .retryable_valid }}{{ .retryable_valid }}{{ else }}null{{ end }},"build_version":{{ .service_version | toJson }},"build_commit":{{ if .build_commit_valid }}{{ .build_commit_valid | toJson }}{{ else }}null{{ end }},"image_digest":{{ if .image_digest_valid }}{{ .image_digest_valid | toJson }}{{ else }}null{{ end }},"image_channel":{{ if .image_channel_valid }}{{ .image_channel_valid | toJson }}{{ else }}null{{ end }},"scripts_revision":{{ if .scripts_revision_valid }}{{ .scripts_revision_valid | toJson }}{{ else }}null{{ end }},"deployment_stage":{{ if .deployment_stage_valid }}{{ .deployment_stage_valid | toJson }}{{ else }}null{{ end }},"script":{{ if .script_valid }}{{ .script_valid | toJson }}{{ else }}null{{ end }},"resource_type":{{ if .resource_type_valid }}{{ .resource_type_valid | toJson }}{{ else }}null{{ end }},"resource_id":{{ if and .resource_id_valid .resource_id_hashed_valid }}{{ .resource_id_valid | toJson }}{{ else }}null{{ end }},"resource_id_hashed":{{ if .resource_id_hashed_valid }}{{ .resource_id_hashed_valid }}{{ else }}false{{ end }},"redaction_applied":false,"redaction_rules":[]}`
 	}
 
 	stage.template {
@@ -862,7 +903,7 @@ loki.process "frontend" {
 	}
 
 	stage.drop {
-		expression          = "(?i)([\"']?(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement)[\"']?[[:space:]]*[:=])"
+		expression          = "(?i)(?:^|[^A-Za-z0-9])[\"']?(authorization|cookie|credential|password|passwd|secret|private_key|api_key|access_token|refresh_token|otp)[\"']?[[:space:]]*[:=]"
 		drop_counter_reason = "forbidden_secret_key"
 	}
 
@@ -905,6 +946,12 @@ loki.process "frontend" {
 			company_id_input             = "company_id",
 			actor_id_input               = "actor_id",
 			user_id_input                = "user_id",
+			user_role_input              = "user_role",
+			branch_id_input              = "branch_id",
+			erp_doc_type_input           = "erp_doc_type",
+			entity_type_input            = "entity_type",
+			erp_doc_id_input             = "erp_doc_id",
+			entity_id_input              = "entity_id",
 			route_input                  = "route",
 			method_input                 = "method",
 			status_input                 = "status",
@@ -1210,13 +1257,48 @@ loki.process "frontend" {
 	}
 
 	stage.template {
+		source   = "user_role_candidate"
+		template = `{{ ToLower (.user_role_input | default "") }}`
+	}
+
+	stage.regex {
+		source     = "user_role_candidate"
+		expression = `^(?P<user_role_valid>[a-z0-9_.-]{1,32})$`
+	}
+
+	stage.regex {
+		source     = "branch_id_input"
+		expression = `^(?P<branch_id_valid>[0-9]{1,20})$`
+	}
+
+	stage.template {
+		source   = "erp_doc_type_candidate"
+		template = `{{ ToLower (.erp_doc_type_input | default .entity_type_input | default "") }}`
+	}
+
+	stage.regex {
+		source     = "erp_doc_type_candidate"
+		expression = `^(?P<erp_doc_type_valid>[a-z0-9_.-]{1,64})$`
+	}
+
+	stage.template {
+		source   = "erp_doc_id_candidate"
+		template = `{{ .erp_doc_id_input | default .entity_id_input }}`
+	}
+
+	stage.regex {
+		source     = "erp_doc_id_candidate"
+		expression = `^(?P<erp_doc_id_valid>[A-Za-z0-9._:-]{1,128})$`
+	}
+
+	stage.template {
 		source   = "redaction_applied"
 		template = `{{ if .redaction_candidate }}true{{ else }}false{{ end }}`
 	}
 
 	stage.template {
 		source   = "canonical_json"
-		template = `{"schema_version":1,"event_time":{{ .event_time | toJson }},"signal":"log","event_type":{{ if .event_type_valid }}{{ .event_type_valid | toJson }}{{ else }}"runtime.lifecycle"{{ end }},"severity":{{ .severity | toJson }},"service_name":{{ .service_name | toJson }},"service_version":{{ .service_version | toJson }},"deployment_environment":{{ .deployment_environment | toJson }},"component":{{ if .component_valid }}{{ .component_valid | toJson }}{{ else }}"unknown"{{ end }},"operation":{{ if .operation_valid }}{{ .operation_valid | toJson }}{{ else }}"unknown"{{ end }},"outcome":{{ .outcome | toJson }},"error_code":{{ if .error_code_valid }}{{ .error_code_valid | toJson }}{{ else }}null{{ end }},"error_type":{{ if .error_type_valid }}{{ .error_type_valid | toJson }}{{ else }}null{{ end }},"request_id":{{ if .request_valid }}{{ .request_valid | toJson }}{{ else }}null{{ end }},"trace_id":{{ if .trace_valid }}{{ .trace_valid | toJson }}{{ else }}null{{ end }},"span_id":{{ if .span_valid }}{{ .span_valid | toJson }}{{ else }}null{{ end }},"parent_span_id":{{ if .parent_span_valid }}{{ .parent_span_valid | toJson }}{{ else }}null{{ end }},"origin_request_id":{{ if .origin_request_valid }}{{ .origin_request_valid | toJson }}{{ else }}null{{ end }},"origin_trace_id":{{ if .origin_trace_valid }}{{ .origin_trace_valid | toJson }}{{ else }}null{{ end }},"operation_id":{{ if .operation_id_valid }}{{ .operation_id_valid | toJson }}{{ else }}null{{ end }},"job_id":{{ if .job_valid }}{{ .job_valid | toJson }}{{ else }}null{{ end }},"tenant_scope":{{ if .tenant_valid }}"tenant"{{ else }}"unknown"{{ end }},"tenant_id":{{ if .tenant_valid }}{{ .tenant_valid | toJson }}{{ else }}null{{ end }},"company_id":{{ if .company_valid }}{{ .company_valid | toJson }}{{ else }}null{{ end }},"actor_id":{{ if .actor_valid }}{{ .actor_valid | toJson }}{{ else if .actor_fallback_valid }}{{ .actor_fallback_valid | toJson }}{{ else }}null{{ end }},"route":{{ if .route_valid }}{{ .route_valid | toJson }}{{ else }}null{{ end }},"method":{{ if .method_valid }}{{ .method_valid | toJson }}{{ else }}null{{ end }},"status_code":{{ if .status_valid }}{{ .status_valid }}{{ else }}null{{ end }},"status_class":{{ if .status_class_valid }}{{ .status_class_valid | toJson }}{{ else }}null{{ end }},"duration_ms":{{ if .duration_valid }}{{ .duration_valid }}{{ else }}null{{ end }},"dependency":{{ if .dependency_valid }}{{ .dependency_valid | toJson }}{{ else }}null{{ end }},"attempt":{{ if .attempt_valid }}{{ .attempt_valid }}{{ else }}null{{ end }},"retryable":{{ if .retryable_valid }}{{ .retryable_valid }}{{ else }}null{{ end }},"build_version":{{ .service_version | toJson }},"build_commit":{{ if .build_commit_valid }}{{ .build_commit_valid | toJson }}{{ else }}null{{ end }},"image_digest":{{ if .image_digest_valid }}{{ .image_digest_valid | toJson }}{{ else }}null{{ end }},"image_channel":{{ if .image_channel_valid }}{{ .image_channel_valid | toJson }}{{ else }}null{{ end }},"scripts_revision":{{ if .scripts_revision_valid }}{{ .scripts_revision_valid | toJson }}{{ else }}null{{ end }},"deployment_stage":{{ if .deployment_stage_valid }}{{ .deployment_stage_valid | toJson }}{{ else }}null{{ end }},"script":{{ if .script_valid }}{{ .script_valid | toJson }}{{ else }}null{{ end }},"resource_type":{{ if .resource_type_valid }}{{ .resource_type_valid | toJson }}{{ else }}null{{ end }},"resource_id":{{ if and .resource_id_valid .resource_id_hashed_valid }}{{ .resource_id_valid | toJson }}{{ else }}null{{ end }},"resource_id_hashed":{{ if .resource_id_hashed_valid }}{{ .resource_id_hashed_valid }}{{ else }}false{{ end }},"redaction_applied":false,"redaction_rules":[]}`
+		template = `{"schema_version":1,"event_time":{{ .event_time | toJson }},"signal":"log","event_type":{{ if .event_type_valid }}{{ .event_type_valid | toJson }}{{ else }}"runtime.lifecycle"{{ end }},"severity":{{ .severity | toJson }},"service_name":{{ .service_name | toJson }},"service_version":{{ .service_version | toJson }},"deployment_environment":{{ .deployment_environment | toJson }},"component":{{ if .component_valid }}{{ .component_valid | toJson }}{{ else }}"unknown"{{ end }},"operation":{{ if .operation_valid }}{{ .operation_valid | toJson }}{{ else }}"unknown"{{ end }},"outcome":{{ .outcome | toJson }},"error_code":{{ if .error_code_valid }}{{ .error_code_valid | toJson }}{{ else }}null{{ end }},"error_type":{{ if .error_type_valid }}{{ .error_type_valid | toJson }}{{ else }}null{{ end }},"request_id":{{ if .request_valid }}{{ .request_valid | toJson }}{{ else }}null{{ end }},"trace_id":{{ if .trace_valid }}{{ .trace_valid | toJson }}{{ else }}null{{ end }},"span_id":{{ if .span_valid }}{{ .span_valid | toJson }}{{ else }}null{{ end }},"parent_span_id":{{ if .parent_span_valid }}{{ .parent_span_valid | toJson }}{{ else }}null{{ end }},"origin_request_id":{{ if .origin_request_valid }}{{ .origin_request_valid | toJson }}{{ else }}null{{ end }},"origin_trace_id":{{ if .origin_trace_valid }}{{ .origin_trace_valid | toJson }}{{ else }}null{{ end }},"operation_id":{{ if .operation_id_valid }}{{ .operation_id_valid | toJson }}{{ else }}null{{ end }},"job_id":{{ if .job_valid }}{{ .job_valid | toJson }}{{ else }}null{{ end }},"tenant_scope":{{ if .tenant_valid }}"tenant"{{ else }}"unknown"{{ end }},"tenant_id":{{ if .tenant_valid }}{{ .tenant_valid | toJson }}{{ else }}null{{ end }},"company_id":{{ if .company_valid }}{{ .company_valid | toJson }}{{ else }}null{{ end }},"actor_id":{{ if .actor_valid }}{{ .actor_valid | toJson }}{{ else if .actor_fallback_valid }}{{ .actor_fallback_valid | toJson }}{{ else }}null{{ end }},"user_role":{{ if .user_role_valid }}{{ .user_role_valid | toJson }}{{ else }}null{{ end }},"branch_id":{{ if .branch_id_valid }}{{ .branch_id_valid | toJson }}{{ else }}null{{ end }},"erp_doc_type":{{ if .erp_doc_type_valid }}{{ .erp_doc_type_valid | toJson }}{{ else }}null{{ end }},"erp_doc_id":{{ if .erp_doc_id_valid }}{{ .erp_doc_id_valid | toJson }}{{ else }}null{{ end }},"route":{{ if .route_valid }}{{ .route_valid | toJson }}{{ else }}null{{ end }},"method":{{ if .method_valid }}{{ .method_valid | toJson }}{{ else }}null{{ end }},"status_code":{{ if .status_valid }}{{ .status_valid }}{{ else }}null{{ end }},"status_class":{{ if .status_class_valid }}{{ .status_class_valid | toJson }}{{ else }}null{{ end }},"duration_ms":{{ if .duration_valid }}{{ .duration_valid }}{{ else }}null{{ end }},"dependency":{{ if .dependency_valid }}{{ .dependency_valid | toJson }}{{ else }}null{{ end }},"attempt":{{ if .attempt_valid }}{{ .attempt_valid }}{{ else }}null{{ end }},"retryable":{{ if .retryable_valid }}{{ .retryable_valid }}{{ else }}null{{ end }},"build_version":{{ .service_version | toJson }},"build_commit":{{ if .build_commit_valid }}{{ .build_commit_valid | toJson }}{{ else }}null{{ end }},"image_digest":{{ if .image_digest_valid }}{{ .image_digest_valid | toJson }}{{ else }}null{{ end }},"image_channel":{{ if .image_channel_valid }}{{ .image_channel_valid | toJson }}{{ else }}null{{ end }},"scripts_revision":{{ if .scripts_revision_valid }}{{ .scripts_revision_valid | toJson }}{{ else }}null{{ end }},"deployment_stage":{{ if .deployment_stage_valid }}{{ .deployment_stage_valid | toJson }}{{ else }}null{{ end }},"script":{{ if .script_valid }}{{ .script_valid | toJson }}{{ else }}null{{ end }},"resource_type":{{ if .resource_type_valid }}{{ .resource_type_valid | toJson }}{{ else }}null{{ end }},"resource_id":{{ if and .resource_id_valid .resource_id_hashed_valid }}{{ .resource_id_valid | toJson }}{{ else }}null{{ end }},"resource_id_hashed":{{ if .resource_id_hashed_valid }}{{ .resource_id_hashed_valid }}{{ else }}false{{ end }},"redaction_applied":false,"redaction_rules":[]}`
 	}
 
 	stage.template {
@@ -1275,7 +1357,7 @@ loki.process "dashboard" {
 	}
 
 	stage.drop {
-		expression          = "(?i)([\"']?(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement)[\"']?[[:space:]]*[:=])"
+		expression          = "(?i)(?:^|[^A-Za-z0-9])[\"']?(authorization|cookie|credential|password|passwd|secret|private_key|api_key|access_token|refresh_token|otp)[\"']?[[:space:]]*[:=]"
 		drop_counter_reason = "forbidden_secret_key"
 	}
 
@@ -1318,6 +1400,12 @@ loki.process "dashboard" {
 			company_id_input             = "company_id",
 			actor_id_input               = "actor_id",
 			user_id_input                = "user_id",
+			user_role_input              = "user_role",
+			branch_id_input              = "branch_id",
+			erp_doc_type_input           = "erp_doc_type",
+			entity_type_input            = "entity_type",
+			erp_doc_id_input             = "erp_doc_id",
+			entity_id_input              = "entity_id",
 			route_input                  = "route",
 			method_input                 = "method",
 			status_input                 = "status",
@@ -1624,13 +1712,48 @@ loki.process "dashboard" {
 	}
 
 	stage.template {
+		source   = "user_role_candidate"
+		template = `{{ ToLower (.user_role_input | default "") }}`
+	}
+
+	stage.regex {
+		source     = "user_role_candidate"
+		expression = `^(?P<user_role_valid>[a-z0-9_.-]{1,32})$`
+	}
+
+	stage.regex {
+		source     = "branch_id_input"
+		expression = `^(?P<branch_id_valid>[0-9]{1,20})$`
+	}
+
+	stage.template {
+		source   = "erp_doc_type_candidate"
+		template = `{{ ToLower (.erp_doc_type_input | default .entity_type_input | default "") }}`
+	}
+
+	stage.regex {
+		source     = "erp_doc_type_candidate"
+		expression = `^(?P<erp_doc_type_valid>[a-z0-9_.-]{1,64})$`
+	}
+
+	stage.template {
+		source   = "erp_doc_id_candidate"
+		template = `{{ .erp_doc_id_input | default .entity_id_input }}`
+	}
+
+	stage.regex {
+		source     = "erp_doc_id_candidate"
+		expression = `^(?P<erp_doc_id_valid>[A-Za-z0-9._:-]{1,128})$`
+	}
+
+	stage.template {
 		source   = "redaction_applied"
 		template = `{{ if .redaction_candidate }}true{{ else }}false{{ end }}`
 	}
 
 	stage.template {
 		source   = "canonical_json"
-		template = `{"schema_version":1,"event_time":{{ .event_time | toJson }},"signal":"log","event_type":{{ if .event_type_valid }}{{ .event_type_valid | toJson }}{{ else }}"runtime.lifecycle"{{ end }},"severity":{{ .severity | toJson }},"service_name":{{ .service_name | toJson }},"service_version":{{ .service_version | toJson }},"deployment_environment":{{ .deployment_environment | toJson }},"component":{{ if .component_valid }}{{ .component_valid | toJson }}{{ else }}"deployment"{{ end }},"operation":{{ if .operation_valid }}{{ .operation_valid | toJson }}{{ else }}"deployment.operation"{{ end }},"outcome":{{ .outcome | toJson }},"error_code":{{ if .error_code_valid }}{{ .error_code_valid | toJson }}{{ else }}null{{ end }},"error_type":{{ if .error_type_valid }}{{ .error_type_valid | toJson }}{{ else }}null{{ end }},"request_id":{{ if .request_valid }}{{ .request_valid | toJson }}{{ else }}null{{ end }},"trace_id":{{ if .trace_valid }}{{ .trace_valid | toJson }}{{ else }}null{{ end }},"span_id":{{ if .span_valid }}{{ .span_valid | toJson }}{{ else }}null{{ end }},"parent_span_id":{{ if .parent_span_valid }}{{ .parent_span_valid | toJson }}{{ else }}null{{ end }},"origin_request_id":{{ if .origin_request_valid }}{{ .origin_request_valid | toJson }}{{ else }}null{{ end }},"origin_trace_id":{{ if .origin_trace_valid }}{{ .origin_trace_valid | toJson }}{{ else }}null{{ end }},"operation_id":{{ if .operation_id_valid }}{{ .operation_id_valid | toJson }}{{ else }}null{{ end }},"job_id":{{ if .job_valid }}{{ .job_valid | toJson }}{{ else }}null{{ end }},"tenant_scope":{{ if .tenant_valid }}"tenant"{{ else if .script_input }}"control_plane"{{ else }}"unknown"{{ end }},"tenant_id":{{ if .tenant_valid }}{{ .tenant_valid | toJson }}{{ else }}null{{ end }},"company_id":{{ if .company_valid }}{{ .company_valid | toJson }}{{ else }}null{{ end }},"actor_id":{{ if .actor_valid }}{{ .actor_valid | toJson }}{{ else if .actor_fallback_valid }}{{ .actor_fallback_valid | toJson }}{{ else }}null{{ end }},"route":{{ if .route_valid }}{{ .route_valid | toJson }}{{ else }}null{{ end }},"method":{{ if .method_valid }}{{ .method_valid | toJson }}{{ else }}null{{ end }},"status_code":{{ if .status_valid }}{{ .status_valid }}{{ else }}null{{ end }},"status_class":{{ if .status_class_valid }}{{ .status_class_valid | toJson }}{{ else }}null{{ end }},"duration_ms":{{ if .duration_valid }}{{ .duration_valid }}{{ else }}null{{ end }},"dependency":{{ if .dependency_valid }}{{ .dependency_valid | toJson }}{{ else }}null{{ end }},"attempt":{{ if .attempt_valid }}{{ .attempt_valid }}{{ else }}null{{ end }},"retryable":{{ if .retryable_valid }}{{ .retryable_valid }}{{ else }}null{{ end }},"build_version":{{ .service_version | toJson }},"build_commit":{{ if .build_commit_valid }}{{ .build_commit_valid | toJson }}{{ else }}null{{ end }},"image_digest":{{ if .image_digest_valid }}{{ .image_digest_valid | toJson }}{{ else }}null{{ end }},"image_channel":{{ if .image_channel_valid }}{{ .image_channel_valid | toJson }}{{ else }}null{{ end }},"scripts_revision":{{ if .scripts_revision_valid }}{{ .scripts_revision_valid | toJson }}{{ else }}null{{ end }},"deployment_stage":{{ if .deployment_stage_valid }}{{ .deployment_stage_valid | toJson }}{{ else }}null{{ end }},"script":{{ if .script_valid }}{{ .script_valid | toJson }}{{ else }}null{{ end }},"resource_type":{{ if .resource_type_valid }}{{ .resource_type_valid | toJson }}{{ else }}null{{ end }},"resource_id":{{ if and .resource_id_valid .resource_id_hashed_valid }}{{ .resource_id_valid | toJson }}{{ else }}null{{ end }},"resource_id_hashed":{{ if .resource_id_hashed_valid }}{{ .resource_id_hashed_valid }}{{ else }}false{{ end }},"redaction_applied":false,"redaction_rules":[]}`
+		template = `{"schema_version":1,"event_time":{{ .event_time | toJson }},"signal":"log","event_type":{{ if .event_type_valid }}{{ .event_type_valid | toJson }}{{ else }}"runtime.lifecycle"{{ end }},"severity":{{ .severity | toJson }},"service_name":{{ .service_name | toJson }},"service_version":{{ .service_version | toJson }},"deployment_environment":{{ .deployment_environment | toJson }},"component":{{ if .component_valid }}{{ .component_valid | toJson }}{{ else }}"deployment"{{ end }},"operation":{{ if .operation_valid }}{{ .operation_valid | toJson }}{{ else }}"deployment.operation"{{ end }},"outcome":{{ .outcome | toJson }},"error_code":{{ if .error_code_valid }}{{ .error_code_valid | toJson }}{{ else }}null{{ end }},"error_type":{{ if .error_type_valid }}{{ .error_type_valid | toJson }}{{ else }}null{{ end }},"request_id":{{ if .request_valid }}{{ .request_valid | toJson }}{{ else }}null{{ end }},"trace_id":{{ if .trace_valid }}{{ .trace_valid | toJson }}{{ else }}null{{ end }},"span_id":{{ if .span_valid }}{{ .span_valid | toJson }}{{ else }}null{{ end }},"parent_span_id":{{ if .parent_span_valid }}{{ .parent_span_valid | toJson }}{{ else }}null{{ end }},"origin_request_id":{{ if .origin_request_valid }}{{ .origin_request_valid | toJson }}{{ else }}null{{ end }},"origin_trace_id":{{ if .origin_trace_valid }}{{ .origin_trace_valid | toJson }}{{ else }}null{{ end }},"operation_id":{{ if .operation_id_valid }}{{ .operation_id_valid | toJson }}{{ else }}null{{ end }},"job_id":{{ if .job_valid }}{{ .job_valid | toJson }}{{ else }}null{{ end }},"tenant_scope":{{ if .tenant_valid }}"tenant"{{ else if .script_input }}"control_plane"{{ else }}"unknown"{{ end }},"tenant_id":{{ if .tenant_valid }}{{ .tenant_valid | toJson }}{{ else }}null{{ end }},"company_id":{{ if .company_valid }}{{ .company_valid | toJson }}{{ else }}null{{ end }},"actor_id":{{ if .actor_valid }}{{ .actor_valid | toJson }}{{ else if .actor_fallback_valid }}{{ .actor_fallback_valid | toJson }}{{ else }}null{{ end }},"user_role":{{ if .user_role_valid }}{{ .user_role_valid | toJson }}{{ else }}null{{ end }},"branch_id":{{ if .branch_id_valid }}{{ .branch_id_valid | toJson }}{{ else }}null{{ end }},"erp_doc_type":{{ if .erp_doc_type_valid }}{{ .erp_doc_type_valid | toJson }}{{ else }}null{{ end }},"erp_doc_id":{{ if .erp_doc_id_valid }}{{ .erp_doc_id_valid | toJson }}{{ else }}null{{ end }},"route":{{ if .route_valid }}{{ .route_valid | toJson }}{{ else }}null{{ end }},"method":{{ if .method_valid }}{{ .method_valid | toJson }}{{ else }}null{{ end }},"status_code":{{ if .status_valid }}{{ .status_valid }}{{ else }}null{{ end }},"status_class":{{ if .status_class_valid }}{{ .status_class_valid | toJson }}{{ else }}null{{ end }},"duration_ms":{{ if .duration_valid }}{{ .duration_valid }}{{ else }}null{{ end }},"dependency":{{ if .dependency_valid }}{{ .dependency_valid | toJson }}{{ else }}null{{ end }},"attempt":{{ if .attempt_valid }}{{ .attempt_valid }}{{ else }}null{{ end }},"retryable":{{ if .retryable_valid }}{{ .retryable_valid }}{{ else }}null{{ end }},"build_version":{{ .service_version | toJson }},"build_commit":{{ if .build_commit_valid }}{{ .build_commit_valid | toJson }}{{ else }}null{{ end }},"image_digest":{{ if .image_digest_valid }}{{ .image_digest_valid | toJson }}{{ else }}null{{ end }},"image_channel":{{ if .image_channel_valid }}{{ .image_channel_valid | toJson }}{{ else }}null{{ end }},"scripts_revision":{{ if .scripts_revision_valid }}{{ .scripts_revision_valid | toJson }}{{ else }}null{{ end }},"deployment_stage":{{ if .deployment_stage_valid }}{{ .deployment_stage_valid | toJson }}{{ else }}null{{ end }},"script":{{ if .script_valid }}{{ .script_valid | toJson }}{{ else }}null{{ end }},"resource_type":{{ if .resource_type_valid }}{{ .resource_type_valid | toJson }}{{ else }}null{{ end }},"resource_id":{{ if and .resource_id_valid .resource_id_hashed_valid }}{{ .resource_id_valid | toJson }}{{ else }}null{{ end }},"resource_id_hashed":{{ if .resource_id_hashed_valid }}{{ .resource_id_hashed_valid }}{{ else }}false{{ end }},"redaction_applied":false,"redaction_rules":[]}`
 	}
 
 	stage.template {
@@ -1689,7 +1812,7 @@ loki.process "platform" {
 	}
 
 	stage.drop {
-		expression          = "(?i)([\"']?(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement)[\"']?[[:space:]]*[:=])"
+		expression          = "(?i)(?:^|[^A-Za-z0-9])[\"']?(authorization|cookie|credential|password|passwd|secret|private_key|api_key|access_token|refresh_token|otp)[\"']?[[:space:]]*[:=]"
 		drop_counter_reason = "forbidden_secret_key"
 	}
 
@@ -1729,6 +1852,14 @@ loki.process "platform" {
 			tenant_input                 = "tenant",
 			tenant_id_input              = "tenant_id",
 			company_id_input             = "company_id",
+			actor_id_input               = "actor_id",
+			user_id_input                = "user_id",
+			user_role_input              = "user_role",
+			branch_id_input              = "branch_id",
+			erp_doc_type_input           = "erp_doc_type",
+			entity_type_input            = "entity_type",
+			erp_doc_id_input             = "erp_doc_id",
+			entity_id_input              = "entity_id",
 			duration_ms_input            = "duration_ms",
 			dependency_input             = "dependency",
 			attempt_input                = "attempt",
@@ -1937,6 +2068,51 @@ loki.process "platform" {
 		template = `{{ if eq .resource_id_hashed_valid "true" }}true{{ end }}`
 	}
 
+	stage.regex {
+		source     = "actor_id_input"
+		expression = `^(?P<actor_valid>[A-Za-z0-9._:-]{1,128})$`
+	}
+
+	stage.regex {
+		source     = "user_id_input"
+		expression = `^(?P<actor_fallback_valid>[A-Za-z0-9._:-]{1,128})$`
+	}
+
+	stage.template {
+		source   = "user_role_candidate"
+		template = `{{ ToLower (.user_role_input | default "") }}`
+	}
+
+	stage.regex {
+		source     = "user_role_candidate"
+		expression = `^(?P<user_role_valid>[a-z0-9_.-]{1,32})$`
+	}
+
+	stage.regex {
+		source     = "branch_id_input"
+		expression = `^(?P<branch_id_valid>[0-9]{1,20})$`
+	}
+
+	stage.template {
+		source   = "erp_doc_type_candidate"
+		template = `{{ ToLower (.erp_doc_type_input | default .entity_type_input | default "") }}`
+	}
+
+	stage.regex {
+		source     = "erp_doc_type_candidate"
+		expression = `^(?P<erp_doc_type_valid>[a-z0-9_.-]{1,64})$`
+	}
+
+	stage.template {
+		source   = "erp_doc_id_candidate"
+		template = `{{ .erp_doc_id_input | default .entity_id_input }}`
+	}
+
+	stage.regex {
+		source     = "erp_doc_id_candidate"
+		expression = `^(?P<erp_doc_id_valid>[A-Za-z0-9._:-]{1,128})$`
+	}
+
 	stage.template {
 		source   = "redaction_applied"
 		template = `{{ if .redaction_candidate }}true{{ else }}false{{ end }}`
@@ -1944,7 +2120,7 @@ loki.process "platform" {
 
 	stage.template {
 		source   = "canonical_json"
-		template = `{"schema_version":1,"event_time":{{ .event_time | toJson }},"signal":"log","event_type":{{ if .event_type_valid }}{{ .event_type_valid | toJson }}{{ else }}"runtime.lifecycle"{{ end }},"severity":{{ .severity | toJson }},"service_name":{{ .service_name | toJson }},"service_version":{{ .service_version | toJson }},"deployment_environment":{{ .deployment_environment | toJson }},"component":{{ if .component_valid }}{{ .component_valid | toJson }}{{ else }}"platform"{{ end }},"operation":{{ if .operation_valid }}{{ .operation_valid | toJson }}{{ else }}"runtime.lifecycle"{{ end }},"outcome":{{ .outcome | toJson }},"error_code":{{ if .error_code_valid }}{{ .error_code_valid | toJson }}{{ else }}null{{ end }},"error_type":{{ if .error_type_valid }}{{ .error_type_valid | toJson }}{{ else }}null{{ end }},"request_id":{{ if .request_valid }}{{ .request_valid | toJson }}{{ else }}null{{ end }},"trace_id":{{ if .trace_valid }}{{ .trace_valid | toJson }}{{ else }}null{{ end }},"span_id":{{ if .span_valid }}{{ .span_valid | toJson }}{{ else }}null{{ end }},"parent_span_id":{{ if .parent_span_valid }}{{ .parent_span_valid | toJson }}{{ else }}null{{ end }},"origin_request_id":{{ if .origin_request_valid }}{{ .origin_request_valid | toJson }}{{ else }}null{{ end }},"origin_trace_id":{{ if .origin_trace_valid }}{{ .origin_trace_valid | toJson }}{{ else }}null{{ end }},"operation_id":{{ if .operation_id_valid }}{{ .operation_id_valid | toJson }}{{ else }}null{{ end }},"job_id":{{ if .job_valid }}{{ .job_valid | toJson }}{{ else }}null{{ end }},"tenant_scope":{{ if .tenant_valid }}"tenant"{{ else }}"control_plane"{{ end }},"tenant_id":{{ if .tenant_valid }}{{ .tenant_valid | toJson }}{{ else }}null{{ end }},"company_id":{{ if .company_valid }}{{ .company_valid | toJson }}{{ else }}null{{ end }},"actor_id":null,"route":null,"method":null,"status_code":null,"status_class":null,"duration_ms":{{ if .duration_valid }}{{ .duration_valid }}{{ else }}null{{ end }},"dependency":{{ if .dependency_valid }}{{ .dependency_valid | toJson }}{{ else }}null{{ end }},"attempt":{{ if .attempt_valid }}{{ .attempt_valid }}{{ else }}null{{ end }},"retryable":{{ if .retryable_valid }}{{ .retryable_valid }}{{ else }}null{{ end }},"build_version":{{ .service_version | toJson }},"build_commit":null,"image_digest":null,"image_channel":null,"scripts_revision":null,"deployment_stage":null,"script":null,"resource_type":{{ if .resource_type_valid }}{{ .resource_type_valid | toJson }}{{ else }}null{{ end }},"resource_id":{{ if and .resource_id_valid .resource_id_hashed_valid }}{{ .resource_id_valid | toJson }}{{ else }}null{{ end }},"resource_id_hashed":{{ if .resource_id_hashed_valid }}{{ .resource_id_hashed_valid }}{{ else }}false{{ end }},"redaction_applied":false,"redaction_rules":[]}`
+		template = `{"schema_version":1,"event_time":{{ .event_time | toJson }},"signal":"log","event_type":{{ if .event_type_valid }}{{ .event_type_valid | toJson }}{{ else }}"runtime.lifecycle"{{ end }},"severity":{{ .severity | toJson }},"service_name":{{ .service_name | toJson }},"service_version":{{ .service_version | toJson }},"deployment_environment":{{ .deployment_environment | toJson }},"component":{{ if .component_valid }}{{ .component_valid | toJson }}{{ else }}"platform"{{ end }},"operation":{{ if .operation_valid }}{{ .operation_valid | toJson }}{{ else }}"runtime.lifecycle"{{ end }},"outcome":{{ .outcome | toJson }},"error_code":{{ if .error_code_valid }}{{ .error_code_valid | toJson }}{{ else }}null{{ end }},"error_type":{{ if .error_type_valid }}{{ .error_type_valid | toJson }}{{ else }}null{{ end }},"request_id":{{ if .request_valid }}{{ .request_valid | toJson }}{{ else }}null{{ end }},"trace_id":{{ if .trace_valid }}{{ .trace_valid | toJson }}{{ else }}null{{ end }},"span_id":{{ if .span_valid }}{{ .span_valid | toJson }}{{ else }}null{{ end }},"parent_span_id":{{ if .parent_span_valid }}{{ .parent_span_valid | toJson }}{{ else }}null{{ end }},"origin_request_id":{{ if .origin_request_valid }}{{ .origin_request_valid | toJson }}{{ else }}null{{ end }},"origin_trace_id":{{ if .origin_trace_valid }}{{ .origin_trace_valid | toJson }}{{ else }}null{{ end }},"operation_id":{{ if .operation_id_valid }}{{ .operation_id_valid | toJson }}{{ else }}null{{ end }},"job_id":{{ if .job_valid }}{{ .job_valid | toJson }}{{ else }}null{{ end }},"tenant_scope":{{ if .tenant_valid }}"tenant"{{ else }}"control_plane"{{ end }},"tenant_id":{{ if .tenant_valid }}{{ .tenant_valid | toJson }}{{ else }}null{{ end }},"company_id":{{ if .company_valid }}{{ .company_valid | toJson }}{{ else }}null{{ end }},"actor_id":{{ if .actor_valid }}{{ .actor_valid | toJson }}{{ else if .actor_fallback_valid }}{{ .actor_fallback_valid | toJson }}{{ else }}null{{ end }},"user_role":{{ if .user_role_valid }}{{ .user_role_valid | toJson }}{{ else }}null{{ end }},"branch_id":{{ if .branch_id_valid }}{{ .branch_id_valid | toJson }}{{ else }}null{{ end }},"erp_doc_type":{{ if .erp_doc_type_valid }}{{ .erp_doc_type_valid | toJson }}{{ else }}null{{ end }},"erp_doc_id":{{ if .erp_doc_id_valid }}{{ .erp_doc_id_valid | toJson }}{{ else }}null{{ end }},"route":null,"method":null,"status_code":null,"status_class":null,"duration_ms":{{ if .duration_valid }}{{ .duration_valid }}{{ else }}null{{ end }},"dependency":{{ if .dependency_valid }}{{ .dependency_valid | toJson }}{{ else }}null{{ end }},"attempt":{{ if .attempt_valid }}{{ .attempt_valid }}{{ else }}null{{ end }},"retryable":{{ if .retryable_valid }}{{ .retryable_valid }}{{ else }}null{{ end }},"build_version":{{ .service_version | toJson }},"build_commit":null,"image_digest":null,"image_channel":null,"scripts_revision":null,"deployment_stage":null,"script":null,"resource_type":{{ if .resource_type_valid }}{{ .resource_type_valid | toJson }}{{ else }}null{{ end }},"resource_id":{{ if and .resource_id_valid .resource_id_hashed_valid }}{{ .resource_id_valid | toJson }}{{ else }}null{{ end }},"resource_id_hashed":{{ if .resource_id_hashed_valid }}{{ .resource_id_hashed_valid }}{{ else }}false{{ end }},"redaction_applied":false,"redaction_rules":[]}`
 	}
 
 	stage.template {
@@ -2003,7 +2179,7 @@ loki.process "nginx" {
 	}
 
 	stage.drop {
-		expression          = "(?i)([\"']?(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement)[\"']?[[:space:]]*[:=])"
+		expression          = "(?i)(?:^|[^A-Za-z0-9])[\"']?(authorization|cookie|credential|password|passwd|secret|private_key|api_key|access_token|refresh_token|otp)[\"']?[[:space:]]*[:=]"
 		drop_counter_reason = "forbidden_secret_key"
 	}
 
@@ -2175,7 +2351,7 @@ loki.process "nginx" {
 
 	stage.template {
 		source   = "canonical_json"
-		template = `{"schema_version":1,"event_time":{{ .event_time | toJson }},"signal":"log","event_type":{{ .event_type | toJson }},"severity":{{ .severity | toJson }},"service_name":"ifritah-nginx","service_version":"unknown","deployment_environment":"unknown","component":"nginx","operation":{{ .event_type | toJson }},"outcome":{{ .outcome | toJson }},"error_code":{{ if .error_code_valid }}{{ .error_code_valid | toJson }}{{ else }}null{{ end }},"error_type":null,"request_id":{{ if .request_valid }}{{ .request_valid | toJson }}{{ else }}null{{ end }},"trace_id":{{ if .trace_valid }}{{ .trace_valid | toJson }}{{ else }}null{{ end }},"span_id":null,"parent_span_id":{{ if .parent_span_valid }}{{ .parent_span_valid | toJson }}{{ else }}null{{ end }},"origin_request_id":null,"origin_trace_id":null,"operation_id":null,"job_id":null,"tenant_scope":"control_plane","tenant_id":null,"company_id":null,"actor_id":null,"route":{{ if .route_valid }}{{ .route_valid | toJson }}{{ else }}null{{ end }},"method":{{ if .method_valid }}{{ .method_valid | toJson }}{{ else }}null{{ end }},"status_code":{{ if .status_valid }}{{ .status_valid }}{{ else }}null{{ end }},"status_class":{{ if .status_class_valid }}{{ .status_class_valid | toJson }}{{ else }}null{{ end }},"duration_ms":{{ if .duration_valid }}{{ .duration_valid }}{{ else }}null{{ end }},"dependency":"upstream","attempt":null,"retryable":null,"build_version":"unknown","build_commit":null,"image_digest":null,"image_channel":null,"scripts_revision":null,"deployment_stage":null,"script":null,"resource_type":{{ if .host_valid }}"nginx_vhost"{{ else }}null{{ end }},"resource_id":null,"resource_id_hashed":false,"redaction_applied":false,"redaction_rules":[]}`
+		template = `{"schema_version":1,"event_time":{{ .event_time | toJson }},"signal":"log","event_type":{{ .event_type | toJson }},"severity":{{ .severity | toJson }},"service_name":"ifritah-nginx","service_version":"unknown","deployment_environment":"unknown","component":"nginx","operation":{{ .event_type | toJson }},"outcome":{{ .outcome | toJson }},"error_code":{{ if .error_code_valid }}{{ .error_code_valid | toJson }}{{ else }}null{{ end }},"error_type":null,"request_id":{{ if .request_valid }}{{ .request_valid | toJson }}{{ else }}null{{ end }},"trace_id":{{ if .trace_valid }}{{ .trace_valid | toJson }}{{ else }}null{{ end }},"span_id":null,"parent_span_id":{{ if .parent_span_valid }}{{ .parent_span_valid | toJson }}{{ else }}null{{ end }},"origin_request_id":null,"origin_trace_id":null,"operation_id":null,"job_id":null,"tenant_scope":"control_plane","tenant_id":null,"company_id":null,"actor_id":null,"user_role":null,"branch_id":null,"erp_doc_type":null,"erp_doc_id":null,"route":{{ if .route_valid }}{{ .route_valid | toJson }}{{ else }}null{{ end }},"method":{{ if .method_valid }}{{ .method_valid | toJson }}{{ else }}null{{ end }},"status_code":{{ if .status_valid }}{{ .status_valid }}{{ else }}null{{ end }},"status_class":{{ if .status_class_valid }}{{ .status_class_valid | toJson }}{{ else }}null{{ end }},"duration_ms":{{ if .duration_valid }}{{ .duration_valid }}{{ else }}null{{ end }},"dependency":"upstream","attempt":null,"retryable":null,"build_version":"unknown","build_commit":null,"image_digest":null,"image_channel":null,"scripts_revision":null,"deployment_stage":null,"script":null,"resource_type":{{ if .host_valid }}"nginx_vhost"{{ else }}null{{ end }},"resource_id":null,"resource_id_hashed":false,"redaction_applied":false,"redaction_rules":[]}`
 	}
 
 	stage.template {
@@ -2265,7 +2441,7 @@ otelcol.processor.filter "unsafe" {
 
 	logs {
 		log_record = [
-			`IsString(body) and IsMatch(body, "(?i)(\"?(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement|message|raw)\"?[[:space:]]*[:=])")`,
+			`IsString(body) and IsMatch(body, "(?i)(?:^|[^A-Za-z0-9])\"?(authorization|cookie|credential|password|passwd|secret|private_key|api_key|access_token|refresh_token|otp)\"?[[:space:]]*[:=]")`,
 			`IsString(body) and Len(body) > 65536`,
 		]
 	}
@@ -2282,7 +2458,7 @@ otelcol.processor.filter "tenant_unsafe" {
 
 	logs {
 		log_record = [
-			`IsString(body) and IsMatch(body, "(?i)(\"?(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement|message|raw)\"?[[:space:]]*[:=])")`,
+			`IsString(body) and IsMatch(body, "(?i)(?:^|[^A-Za-z0-9])\"?(authorization|cookie|credential|password|passwd|secret|private_key|api_key|access_token|refresh_token|otp)\"?[[:space:]]*[:=]")`,
 			`IsString(body) and Len(body) > 65536`,
 		]
 	}
@@ -2377,11 +2553,20 @@ otelcol.processor.transform "sanitize" {
 			`set(attributes["operation"], attributes["ifritah.operation"]) where attributes["ifritah.operation"] != nil`,
 			`set(attributes["operation"], attributes["db.operation.name"]) where attributes["operation"] == nil and attributes["db.operation.name"] != nil`,
 			`set(attributes["operation"], attributes["messaging.operation.type"]) where attributes["operation"] == nil and attributes["messaging.operation.type"] != nil`,
+			// Shared OTLP receiver intentionally never promotes caller-supplied tenant.id;
+			// preserve canonical actor/role/branch/ERP/POS/ZATCA/DB span context instead.
+			`set(attributes["actor_id"], attributes["enduser.id"]) where attributes["actor_id"] == nil and attributes["enduser.id"] != nil`,
+			`set(attributes["user_role"], attributes["user.role"]) where attributes["user_role"] == nil and attributes["user.role"] != nil`,
+			`set(attributes["branch_id"], attributes["branch.id"]) where attributes["branch_id"] == nil and attributes["branch.id"] != nil`,
+			`set(attributes["erp_doc_type"], attributes["erp.doc_type"]) where attributes["erp_doc_type"] == nil and attributes["erp.doc_type"] != nil`,
+			`set(attributes["erp_doc_id"], attributes["erp.doc_id"]) where attributes["erp_doc_id"] == nil and attributes["erp.doc_id"] != nil`,
+			`set(attributes["pos_id"], attributes["pos.id"]) where attributes["pos_id"] == nil and attributes["pos.id"] != nil`,
+			`set(attributes["db_name"], attributes["db.name"]) where attributes["db_name"] == nil and attributes["db.name"] != nil`,
 			`set(attributes["duration_ms"], (end_time_unix_nano - start_time_unix_nano) / 1000000)`,
 			`delete_key(attributes, "service_name")`,
 			`set(attributes["service_name"], resource.attributes["service.name"]) where resource.attributes["service.name"] != nil`,
 			`delete_matching_keys(attributes, "(?i).*(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement|message|raw|stacktrace).*")`,
-			`keep_keys(attributes, ["service_name", "request_id", "company_id", "actor_id", "operation_id", "job_id", "method", "route", "status_code", "duration_ms", "operation", "error_type", "db.system", "messaging.system", "resource_type", "resource_id"])`,
+			`keep_keys(attributes, ["service_name", "request_id", "company_id", "actor_id", "user_role", "branch_id", "erp_doc_type", "erp_doc_id", "pos_id", "bill_request_id", "db_name", "operation_id", "job_id", "method", "route", "status_code", "duration_ms", "operation", "error_type", "db.system", "messaging.system", "resource_type", "resource_id"])`,
 			`replace_all_patterns(attributes, "value", "eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}", "[REDACTED_JWT]")`,
 			`replace_all_patterns(attributes, "value", "(?i)(bearer|basic)[[:space:]]+[A-Za-z0-9._~+/=-]{8,}", "$1 [REDACTED]")`,
 			`replace_all_patterns(attributes, "value", "([a-z][a-z0-9+.-]*://[^/:[:space:]\"']+:)[^@[:space:]\"']+(@)", "$1[REDACTED]$2")`,
@@ -2427,12 +2612,14 @@ otelcol.processor.transform "sanitize" {
 			`replace_pattern(body, "eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}", "[REDACTED_JWT]") where IsString(body)`,
 			`replace_pattern(body, "(?i)(bearer|basic)[[:space:]]+[A-Za-z0-9._~+/=-]{8,}", "$1 [REDACTED]") where IsString(body)`,
 			`replace_pattern(body, "([a-z][a-z0-9+.-]*://[^/:[:space:]\"']+:)[^@[:space:]\"']+(@)", "$1[REDACTED]$2") where IsString(body)`,
-			`replace_pattern(body, "(?i)(password|passwd|otp|cookie|authorization)([\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^\"',;\\s}]+", "$1$2[REDACTED]") where IsString(body)`,
+			`replace_pattern(body, "(?i)(password|passwd|secret|credential|private_key|api_key|access_token|refresh_token|otp|cookie|authorization)([\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^\"',;\\s}]+", "$1$2[REDACTED]") where IsString(body)`,
 			`merge_maps(attributes, ParseJSON(body), "upsert") where IsString(body) and IsMatch(body, "^\\s*\\{")`,
 			`replace_pattern(body, "(?s)^(.{0,1000}.{0,1000}.{0,1000}.{0,1000}).*$", "$1[TRUNCATED]") where IsString(body) and Len(body) > 4000`,
 			`delete_matching_keys(attributes, "(?i).*(authorization|cookie|credential|password|secret|session|token|otp|payload|body|query|sql|statement|message|raw).*")`,
-			`set(attributes["service_name"], resource.attributes["service.name"]) where resource.attributes["service.name"] != nil`,
-			`keep_keys(attributes, ["schema_version", "event_time", "signal", "event_type", "severity", "service_name", "service_version", "deployment_environment", "component", "operation", "outcome", "error_code", "error_type", "request_id", "trace_id", "span_id", "parent_span_id", "origin_request_id", "origin_trace_id", "operation_id", "job_id", "tenant_scope", "tenant_id", "company_id", "actor_id", "route", "method", "status_code", "status_class", "duration_ms", "dependency", "attempt", "retryable", "build_version", "build_commit", "image_digest", "image_channel", "scripts_revision", "deployment_stage", "script", "resource_type", "resource_id", "resource_id_hashed", "redaction_applied", "redaction_rules", "container_role"])`,
+			`set(attributes["service_name"], "ifritah-tenant") where resource.attributes["service.name"] == "ifritah-tenant"`,
+			`set(attributes["service_name"], resource.attributes["service.name"]) where (attributes["service_name"] == nil or attributes["service_name"] == "" or attributes["service_name"] == "unknown") and resource.attributes["service.name"] != nil`,
+			`set(resource.attributes["service.name"], attributes["service_name"]) where (resource.attributes["service.name"] == nil or resource.attributes["service.name"] == "" or resource.attributes["service.name"] == "otel-collector") and attributes["service_name"] != nil and attributes["service_name"] != "" and attributes["service_name"] != "unknown"`,
+			`keep_keys(attributes, ["schema_version", "event_time", "signal", "event_type", "severity", "service_name", "service_version", "deployment_environment", "component", "operation", "outcome", "error_code", "error_type", "request_id", "trace_id", "span_id", "parent_span_id", "origin_request_id", "origin_trace_id", "operation_id", "job_id", "tenant_scope", "tenant_id", "company_id", "actor_id", "user_role", "branch_id", "erp_doc_type", "erp_doc_id", "route", "method", "status_code", "status_class", "duration_ms", "dependency", "attempt", "retryable", "build_version", "build_commit", "image_digest", "image_channel", "scripts_revision", "deployment_stage", "script", "resource_type", "resource_id", "resource_id_hashed", "redaction_applied", "redaction_rules", "container_role"])`,
 			`truncate_all(attributes, 256)`,
 		]
 	}

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1920,8 +1921,50 @@ func buildArgv(sc *scripts.Script, form url.Values) ([]string, error) {
 				return nil, fmt.Errorf("DB only cannot be combined with Tenant DB")
 			}
 		}
+	case "logs-zatca-daemon":
+		if rawTail := strings.TrimSpace(form.Get("tail")); rawTail != "" {
+			if !zatcaLogsDigitsRE.MatchString(rawTail) {
+				return nil, fmt.Errorf("Tail lines must be an integer between 1 and 5000")
+			}
+			n, err := strconv.Atoi(rawTail)
+			if err != nil || n < 1 || n > 5000 {
+				return nil, fmt.Errorf("Tail lines must be an integer between 1 and 5000")
+			}
+		}
+		if rawSince := strings.TrimSpace(form.Get("since")); rawSince != "" {
+			if !isValidZatcaLogsSince(rawSince) {
+				return nil, fmt.Errorf("Since must be a relative duration (e.g. 30m, 1h, 1d) or RFC3339 timestamp")
+			}
+		}
+		if rawGrep := strings.TrimSpace(form.Get("grep")); rawGrep != "" {
+			if len(rawGrep) > 200 || strings.ContainsAny(rawGrep, "\r\n\x00") {
+				return nil, fmt.Errorf("Filter text must be 200 characters or fewer without newlines")
+			}
+		}
 	}
 	return append(positionals, flags...), nil
+}
+
+var (
+	zatcaLogsDigitsRE   = regexp.MustCompile(`^[0-9]+$`)
+	zatcaLogsSinceRelRE = regexp.MustCompile(`^([0-9]+[smhd])+$`)
+	zatcaLogsNonZeroRE  = regexp.MustCompile(`[1-9]`)
+)
+
+func isValidZatcaLogsSince(v string) bool {
+	if len(v) == 0 || len(v) > 64 {
+		return false
+	}
+	if zatcaLogsSinceRelRE.MatchString(v) && zatcaLogsNonZeroRE.MatchString(v) {
+		return true
+	}
+	if _, err := time.Parse(time.RFC3339Nano, v); err == nil {
+		return true
+	}
+	if _, err := time.Parse("2006-01-02", v); err == nil {
+		return true
+	}
+	return false
 }
 
 func expandImageVersion(sc *scripts.Script, form url.Values) (url.Values, error) {

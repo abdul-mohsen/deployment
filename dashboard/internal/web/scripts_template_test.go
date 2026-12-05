@@ -64,7 +64,7 @@ func TestScriptsTemplateGroupsCommandsByOperatorIntent(t *testing.T) {
 		{
 			id:    "read-only-status",
 			title: "Read-only / status",
-			slug:  []string{"status", "list-tenants", "migration-status", "tail-logs", "verify-mysql", "verify-zatca-environment", "discover-dokku-nginx", "watch-dokku-traffic"},
+			slug:  []string{"status", "list-tenants", "migration-status", "tail-logs", "logs-zatca-daemon", "verify-mysql", "verify-zatca-environment", "discover-dokku-nginx", "watch-dokku-traffic"},
 		},
 		{
 			id:    "deployment-lifecycle",

@@ -15,6 +15,7 @@ RELOAD_SCRIPT="scripts/reload-zatca-daemon.sh"
 
 echo "=== ZATCA runtime shell syntax ==="
 bash -n "$SETUP_SCRIPT" "$HEALTH_SCRIPT" "$RELOAD_SCRIPT" \
+    scripts/logs-zatca-daemon.sh \
     scripts/verify-zatca-environment.sh \
     scripts/create-tenant.sh scripts/remove-tenant.sh scripts/cleanup-broken-tenant.sh \
     scripts/restart-stack.sh scripts/setup-nats.sh scripts/deployctl.sh \
@@ -85,6 +86,11 @@ if grep -qE -- '--xml-dir|ZATCA_XML_ROOT|--nats-url|NATS_URL' "$COMPOSE_FILE"; t
     fail "Compose forwards flags or storage wiring removed from the daemon contract"
 fi
 grep -qF '/healthz' "$COMPOSE_FILE" || fail "container readiness probe is missing"
+grep -qF -- '--header="Authorization: Basic' "$COMPOSE_FILE" \
+    || fail "container healthcheck does not use BusyBox-compatible Basic Auth header"
+if grep -qE -- 'wget.*(--user=|--password=)' "$COMPOSE_FILE"; then
+    fail "container healthcheck uses GNU-only wget --user/--password flags rejected by Alpine BusyBox wget"
+fi
 if grep -qE 'MAX_WORKERS|MAX_PENDING|MAX_ACK_PENDING' "$COMPOSE_FILE"; then
     fail "Compose advertises limits the daemon does not consume"
 fi
@@ -152,6 +158,13 @@ echo "=== deployctl command mapping ==="
 [ "$(bash scripts/deployctl.sh --plan --config /opt/deployment/config.env setup zatca-health)" = \
     "bash scripts/health-zatca-daemon.sh --config /opt/deployment/config.env" ] \
     || fail "daemon config forwarding"
+[ "$(bash scripts/deployctl.sh --plan --config /opt/deployment/config.env zatca logs --tail 100)" = \
+    "bash scripts/logs-zatca-daemon.sh --tail 100 --config /opt/deployment/config.env" ] \
+    || fail "zatca logs mapping and config forwarding"
+[ "$(bash scripts/deployctl.sh --plan setup zatca-logs)" = \
+    "bash scripts/logs-zatca-daemon.sh" ] || fail "setup zatca-logs mapping"
+[ "$(bash scripts/deployctl.sh --plan stack zatca-logs)" = \
+    "bash scripts/logs-zatca-daemon.sh" ] || fail "stack zatca-logs mapping"
 pass "deployctl mappings"
 
 echo

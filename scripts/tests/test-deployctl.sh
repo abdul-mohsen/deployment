@@ -104,6 +104,15 @@ expect_plan "bash scripts/sync-tenant-nats.sh --include-stopped --config /opt/de
 expect_plan "bash scripts/verify-zatca-environment.sh" \
     setup verify
 
+expect_plan "bash scripts/logs-zatca-daemon.sh --tail 100 --with-health --config /opt/deployment/config.prod.env" \
+    --config /opt/deployment/config.prod.env zatca logs --tail 100 --with-health
+
+expect_plan "bash scripts/logs-zatca-daemon.sh --since 1h --config /opt/deployment/config.prod.env" \
+    --env-file=/opt/deployment/config.prod.env setup zatca-logs --since 1h
+
+expect_plan "bash scripts/logs-zatca-daemon.sh --grep error --config /opt/deployment/config.prod.env" \
+    --config /opt/deployment/config.prod.env stack zatca-logs --grep error
+
 expect_plan "bash scripts/rebuild-zatca-daemon.sh --source-dir /opt/src/zatca-daemon --revision 0123456789abcdef0123456789abcdef01234567 --sdk-context /opt/private/zatca-sdk --config /opt/deployment/config.env" \
     --config /opt/deployment/config.env stack rebuild-zatca-daemon \
     --source-dir /opt/src/zatca-daemon \

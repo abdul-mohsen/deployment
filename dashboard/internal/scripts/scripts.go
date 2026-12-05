@@ -387,6 +387,8 @@ func (s Script) ControlCommand() string {
 		return "tenant restore"
 	case "tail-logs":
 		return "tenant logs"
+	case "logs-zatca-daemon":
+		return "zatca logs"
 	case "verify-mysql":
 		return "db verify"
 	case "verify-zatca-environment":
@@ -436,7 +438,7 @@ type CommandGroup struct {
 // GroupID returns the stable command-index group identifier for a script.
 func (s Script) GroupID() string {
 	switch s.Slug() {
-	case "status", "list-tenants", "migration-status", "tail-logs", "verify-mysql",
+	case "status", "list-tenants", "migration-status", "tail-logs", "logs-zatca-daemon", "verify-mysql",
 		"verify-zatca-environment", "discover-dokku-nginx", "watch-dokku-traffic":
 		return commandGroupReadOnlyStatus
 	case "backup-tenant", "manage-backups", "restore-tenant":
@@ -463,7 +465,7 @@ func (s Script) Group() string {
 // impact before an operator opens the command.
 func (s Script) ImpactClass() string {
 	switch s.Slug() {
-	case "status", "list-tenants", "migration-status", "tail-logs", "verify-mysql",
+	case "status", "list-tenants", "migration-status", "tail-logs", "logs-zatca-daemon", "verify-mysql",
 		"verify-zatca-environment", "discover-dokku-nginx", "watch-dokku-traffic":
 		return "read-only"
 	case "remove-tenant", "cleanup-broken-tenant", "cleanup-old-files", "restore-tenant":
@@ -778,6 +780,21 @@ func Catalog() []Script {
 				{Name: "type", Label: "App type", Flag: "--type", Type: "select", Options: []string{"backend", "frontend"}},
 				{Name: "grep", Label: "Pattern", Flag: "--grep", Type: "text"},
 				{Name: "since", Label: "Since (e.g. 1h)", Flag: "--since", Type: "text"},
+			},
+		},
+		{
+			Name: "logs-zatca-daemon.sh", Title: "ZATCA daemon logs",
+			Summary: "View secret-redacted ZATCA daemon container logs with bounded tail, optional time window, fixed-string filter, and health summary.",
+			Fields: []Field{
+				{Name: "tail", Label: "Tail lines", Flag: "--tail", Type: "text", Default: "200", Placeholder: "200",
+					Help: "Number of recent log lines to fetch (1-5000)."},
+				{Name: "since", Label: "Since (optional)", Flag: "--since", Type: "text", Placeholder: "1h or 2026-12-05T00:00:00Z",
+					Help: "Relative duration (e.g. 30m, 1h, 1d) or RFC3339 timestamp."},
+				{Name: "grep", Label: "Filter text (optional)", Flag: "--grep", Type: "text", Placeholder: "error",
+					Help: "Case-insensitive fixed-string filter applied after secret redaction (max 200 chars)."},
+				{Name: "timestamps", Label: "Include timestamps", Flag: "--timestamps", Type: "checkbox", Boolean: true},
+				{Name: "with_health", Label: "Include health summary", Flag: "--with-health", Type: "checkbox", Boolean: true,
+					Help: "Print container state and redacted /healthz readiness status before logs."},
 			},
 		},
 		{

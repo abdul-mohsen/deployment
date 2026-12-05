@@ -55,6 +55,7 @@ jobs:
           bash scripts/tests/test-deployctl.sh
           bash scripts/tests/test-migrate-zatca-master.sh
           bash scripts/tests/test-zatca-runtime.sh
+          bash scripts/tests/test-logs-zatca-daemon.sh
           bash scripts/tests/test-rebuild-zatca-daemon.sh
           bash scripts/tests/test-verify-zatca-environment.sh
           bash scripts/tests/test-sync-tenant-nats.sh

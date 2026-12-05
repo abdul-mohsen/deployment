@@ -85,7 +85,78 @@ assert 'delete_key(attributes, "tenant_id")' not in san_body, "sanitize must not
 parse_idx = san_body.index('merge_maps(attributes, ParseJSON(body), "upsert")')
 trunc_idx = san_body.index('Len(body) > 4000')
 assert parse_idx < trunc_idx, "ParseJSON(body) must run before body truncation"
-import re
+log_ctx = re.search(r'log_statements\s*\{\s*context\s*=\s*"log"(.*?)\n\t\}', san_body, re.S)
+assert log_ctx, "missing sanitize log_statements context=log"
+log_ctx_body = log_ctx.group(1)
+assert 'set(attributes["service_name"], resource.attributes["service.name"]) where resource.attributes["service.name"] != nil' not in log_ctx_body, \
+    "sanitize log context must not unconditionally overwrite extracted Loki service_name with otel-collector"
+assert 'set(attributes["service_name"], "ifritah-tenant") where resource.attributes["service.name"] == "ifritah-tenant"' in log_ctx_body, \
+    "sanitize must still enforce ifritah-tenant on tenant OTLP logs"
+assert '(attributes["service_name"] == nil or attributes["service_name"] == "" or attributes["service_name"] == "unknown") and resource.attributes["service.name"] != nil' in log_ctx_body, \
+    "sanitize must only fall back to resource service.name when log service_name is unset or unknown"
+assert 'set(resource.attributes["service.name"], attributes["service_name"])' in log_ctx_body, \
+    "sanitize must promote real extracted service_name over default otel-collector resource service.name"
+
+for span_attr in ("actor_id", "user_role", "branch_id", "erp_doc_type", "erp_doc_id", "pos_id", "bill_request_id", "db_name"):
+    assert f'"{span_attr}"' in san_body, f"sanitize trace/log keep_keys missing {span_attr}"
+for span_map in (
+    'set(attributes["actor_id"], attributes["enduser.id"])',
+    'set(attributes["user_role"], attributes["user.role"])',
+    'set(attributes["branch_id"], attributes["branch.id"])',
+    'set(attributes["erp_doc_type"], attributes["erp.doc_type"])',
+    'set(attributes["erp_doc_id"], attributes["erp.doc_id"])',
+    'set(attributes["pos_id"], attributes["pos.id"])',
+    'set(attributes["db_name"], attributes["db.name"])',
+):
+    assert span_map in san_body, f"sanitize trace span mapping missing: {span_map}"
+
+for pipe_name in ("backend", "frontend", "dashboard", "platform"):
+    pipe = re.search(rf'loki\.process "{pipe_name}"\s*\{{(.*?)\n\}}', text, re.S)
+    assert pipe, f"missing loki.process {pipe_name}"
+    pbody = pipe.group(1)
+    for field in ("user_role", "branch_id", "erp_doc_type", "erp_doc_id"):
+        assert f'"{field}":' in pbody, f"loki.process {pipe_name} canonical_json missing {field}"
+    if pipe_name == "platform":
+        assert 'actor_id_input' in pbody and 'user_id_input' in pbody, "platform pipeline must extract actor_id/user_id"
+        assert '"actor_id":{{ if .actor_valid }}' in pbody, "platform canonical_json must emit actor_id"
+
+drop_matches = re.findall(r'stage\.drop\s*\{\s*expression\s*=\s*"((?:\\.|[^"\\])+)"\s*drop_counter_reason\s*=\s*"forbidden_secret_key"', text)
+assert len(drop_matches) == 5, f"expected 5 forbidden_secret_key rules, got {len(drop_matches)}"
+filter_matches = re.findall(r'otelcol\.processor\.filter "(?:tenant_)?unsafe"\s*\{.*?IsString\(body\) and IsMatch\(body, "((?:\\.|[^"\\])+)"\)', text, re.S)
+assert len(filter_matches) == 2, f"expected 2 unsafe/tenant_unsafe log filter rules, got {len(filter_matches)}"
+for raw_expr in drop_matches + filter_matches:
+    unescaped = raw_expr.replace('\\"', '"').replace('\\\\', '\\').replace('[[:space:]]', r'\s')
+    pat = re.compile(unescaped)
+    for secret_line in (
+        '{"authorization": "Bearer abc"}',
+        '{"cookie": "sid=123"}',
+        '{"auth_cookie": "sid=123"}',
+        '{"credential": "abc"}',
+        '{"db_credential": "abc"}',
+        '{"password": "abc"}',
+        '{"db_password": "abc"}',
+        'NATS_PASSWORD=abc',
+        'ZATCA_DB_PASSWORD=abc',
+        '{"secret": "abc"}',
+        '{"client_secret": "abc"}',
+        '{"private_key": "abc"}',
+        '{"rsa_private_key": "abc"}',
+        '{"x_api_key": "abc"}',
+        '{"oauth_access_token": "abc"}',
+        '{"user_refresh_token": "abc"}',
+        '{"otp": "123456"}',
+        '{"user_otp": "123456"}',
+    ):
+        assert pat.search(secret_line), f"secret drop/filter failed to block: {secret_line}"
+    for normal_line in (
+        '{"msg":"db.error","err":"sql: no rows in result set"}',
+        '{"msg":"http.request.completed","query":"select","body":"ok","payload":"v1","statement":"s1","session_id":"s-1","token_count":3}',
+    ):
+        assert not pat.search(normal_line), f"secret drop/filter falsely dropped normal log: {normal_line}"
+
+assert 'replace_pattern(body, "(?i)(password|passwd|secret|credential|private_key|api_key|access_token|refresh_token|otp|cookie|authorization)' in san_body, \
+    "sanitize body redaction must cover compound secret keys"
+
 for m in re.finditer(r'\{(\d+)(?:,(\d+))?\}', text):
     hi = int(m.group(2) or m.group(1))
     assert hi <= 1000, f"Go RE2 rejects repeat count > 1000 in config.alloy: {m.group(0)}"

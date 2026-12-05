@@ -12,6 +12,7 @@ func TestZATCARuntimeScriptsAreCatalogued(t *testing.T) {
 	}{
 		{name: "setup-zatca-daemon.sh", control: "setup zatca-daemon", groupID: commandGroupDeployment, impact: "high-impact", danger: true},
 		{name: "health-zatca-daemon.sh", control: "setup zatca-health", groupID: commandGroupDeployment, impact: "state-changing", danger: false},
+		{name: "logs-zatca-daemon.sh", control: "zatca logs", groupID: commandGroupReadOnlyStatus, impact: "read-only", danger: false},
 		{name: "reload-zatca-daemon.sh", control: "setup zatca-reload", groupID: commandGroupDeployment, impact: "high-impact", danger: true},
 		{name: "sync-tenant-nats.sh", control: "nats sync", groupID: commandGroupDeployment, impact: "high-impact", danger: true},
 		{name: "verify-zatca-environment.sh", control: "stack verify", groupID: commandGroupReadOnlyStatus, impact: "read-only", danger: false},
@@ -40,7 +41,7 @@ func TestZATCARuntimeScriptsAreCatalogued(t *testing.T) {
 }
 
 func TestZATCARuntimeHealthScriptIsNotDangerous(t *testing.T) {
-	for _, name := range []string{"health-zatca-daemon.sh", "verify-zatca-environment.sh"} {
+	for _, name := range []string{"health-zatca-daemon.sh", "logs-zatca-daemon.sh", "verify-zatca-environment.sh"} {
 		script := Find(name)
 		if script == nil {
 			t.Fatalf("%s is not in the dashboard catalog", name)

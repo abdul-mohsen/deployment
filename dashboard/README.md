@@ -12,10 +12,11 @@ Argo-CD-inspired web UI for the Dokku tenants on this server.
   cleanup/deletion) with impact and confirmation cues
 - Durable activity history for tenant, app, and command operations
 - Command forms backed by `scripts/deployctl.sh` with streamed output
-- Built-in ZATCA/NATS actions: `sync-tenant-nats.sh` (`nats sync`) and
-  `verify-zatca-environment.sh` (`stack verify`) in the Scripts catalog, Fleet
-  header quick actions (`Sync NATS`, `Verify ZATCA`), and per-tenant Quick
-  links (`Sync NATS`, `Verify NATS`)
+- Built-in ZATCA/NATS actions: `logs-zatca-daemon.sh` (`zatca logs`),
+  `sync-tenant-nats.sh` (`nats sync`), and `verify-zatca-environment.sh`
+  (`stack verify`) in the Scripts catalog, Fleet header quick actions
+  (`Sync NATS`, `Verify ZATCA`), and per-tenant Quick links (`Sync NATS`,
+  `Verify NATS`)
 - Command output and tenant activity panels show idle/running/success/failure
   states and retain the most recent 200 browser-side activity lines across
   refreshes (an interrupted run is shown as failed)

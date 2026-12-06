@@ -927,11 +927,49 @@ openobserve_connect_running_app() {
     done < <(openobserve_running_app_containers "$app")
 }
 
+# Load all Dokku config key/value pairs for an app in a single `dokku config:show`
+# call into the caller-provided associative array without eval. Returns 0 when the
+# batched output was recognized (including an app with zero config vars), or 1 when
+# `config:show` failed or returned empty/unrecognized output so callers can fall
+# back to per-key `dokku config:get`.
+dokku_load_app_config() {
+    local __dokku_cfg_app="$1"
+    local -n __dokku_cfg_out="$2"
+    local __dokku_cfg_raw __dokku_cfg_line __dokku_cfg_recognized=0
+    local __dokku_cfg_key __dokku_cfg_val
+
+    __dokku_cfg_out=()
+    [ -n "$__dokku_cfg_app" ] || return 1
+
+    if ! __dokku_cfg_raw="$(dokku config:show "$__dokku_cfg_app" 2>/dev/null)"; then
+        return 1
+    fi
+    [ -n "$__dokku_cfg_raw" ] || return 1
+
+    while IFS= read -r __dokku_cfg_line; do
+        __dokku_cfg_line="${__dokku_cfg_line%$'\r'}"
+        case "$__dokku_cfg_line" in
+            "=====>"*" env vars"*)
+                __dokku_cfg_recognized=1
+                continue
+                ;;
+        esac
+        if [[ "$__dokku_cfg_line" =~ ^([A-Za-z_][A-Za-z0-9_]*):[[:space:]]*(.*)$ ]]; then
+            __dokku_cfg_key="${BASH_REMATCH[1]}"
+            __dokku_cfg_val="${BASH_REMATCH[2]}"
+            __dokku_cfg_out["$__dokku_cfg_key"]="$__dokku_cfg_val"
+            __dokku_cfg_recognized=1
+        fi
+    done <<< "$__dokku_cfg_raw"
+
+    [ "$__dokku_cfg_recognized" -eq 1 ]
+}
+
 openobserve_persist_app_network() {
-    local app="$1" network="$2" current existing found=0
+    local app="$1" network="$2" cfg_ref="${3:-}" current existing found=0
     local -a networks=()
 
-    if ! openobserve_capture_app_network "$app" "$network"; then
+    if ! openobserve_capture_app_network "$app" "$network" "$cfg_ref"; then
         return 1
     fi
     current="$(openobserve_app_network_value "$app" --network-computed-attach-post-deploy)" || \
@@ -966,10 +1004,12 @@ openobserve_restart_running_app() {
 }
 
 openobserve_app_configure() {
-    local app="$1" component="$2" environment
+    local app="$1" component="$2" cfg_ref="${3:-}" environment
     local queue_size batch_default batch_size schedule_delay export_timeout sampler sampler_arg
     local resource_attributes otlp_headers pair key expected current changed=0
+    local batch_loaded=0
     local -a args=()
+    declare -A current_cfg=()
 
     environment="$(openobserve_environment_name)"
     queue_size="$(openobserve_bound_int \
@@ -1013,10 +1053,27 @@ openobserve_app_configure() {
         args+=("METRICS_TOKEN=${OPENOBSERVE_TENANT_OTLP_TOKEN}")
     fi
 
+    if [ "$cfg_ref" = "-" ]; then
+        batch_loaded=0
+    elif [ -n "$cfg_ref" ]; then
+        local -n __oo_app_cfg_ref="$cfg_ref"
+        batch_loaded=1
+    elif dokku_load_app_config "$app" current_cfg; then
+        batch_loaded=1
+    fi
+
     for pair in "${args[@]}"; do
         key="${pair%%=*}"
         expected="${pair#*=}"
-        current="$(dokku config:get "$app" "$key" 2>/dev/null || true)"
+        if [ "$batch_loaded" -eq 1 ]; then
+            if [ -n "$cfg_ref" ]; then
+                current="${__oo_app_cfg_ref["$key"]:-}"
+            else
+                current="${current_cfg["$key"]:-}"
+            fi
+        else
+            current="$(dokku config:get "$app" "$key" 2>/dev/null || true)"
+        fi
         if [ "$current" != "$expected" ]; then
             changed=1
             break
@@ -1028,6 +1085,7 @@ openobserve_app_configure() {
             openobserve_warn "could not configure OTLP tracing environment on $app."
             return 1
         fi
+        openobserve_info "updated OTLP tracing config on ${app}."
         openobserve_restart_running_app "$app"
     fi
     return 0
@@ -1062,12 +1120,41 @@ openobserve_set_app_networks() {
 }
 
 openobserve_capture_app_network() {
-    local app="$1" network="${2:-}" captured wiring previous existing
+    local app="$1" network="${2:-}" cfg_ref="${3:-}" captured wiring previous existing
+    local batch_loaded=0
     local -a networks=() remaining=()
-    captured="$(dokku config:get "$app" IFRITAH_OPENOBSERVE_NETWORK_CAPTURED 2>/dev/null || true)"
+    declare -A current_cfg=()
+
+    if [ "$cfg_ref" = "-" ]; then
+        batch_loaded=0
+    elif [ -n "$cfg_ref" ]; then
+        local -n __oo_cap_cfg_ref="$cfg_ref"
+        batch_loaded=1
+    elif dokku_load_app_config "$app" current_cfg; then
+        batch_loaded=1
+    fi
+
+    if [ "$batch_loaded" -eq 1 ]; then
+        if [ -n "$cfg_ref" ]; then
+            captured="${__oo_cap_cfg_ref[IFRITAH_OPENOBSERVE_NETWORK_CAPTURED]:-}"
+        else
+            captured="${current_cfg[IFRITAH_OPENOBSERVE_NETWORK_CAPTURED]:-}"
+        fi
+    else
+        captured="$(dokku config:get "$app" IFRITAH_OPENOBSERVE_NETWORK_CAPTURED 2>/dev/null || true)"
+    fi
     [ "$captured" = "1" ] && return 0
+
     previous="$(openobserve_app_network_value "$app" --network-attach-post-deploy)" || return 1
-    wiring="$(dokku config:get "$app" IFRITAH_OPENOBSERVE_WIRING 2>/dev/null || true)"
+    if [ "$batch_loaded" -eq 1 ]; then
+        if [ -n "$cfg_ref" ]; then
+            wiring="${__oo_cap_cfg_ref[IFRITAH_OPENOBSERVE_WIRING]:-}"
+        else
+            wiring="${current_cfg[IFRITAH_OPENOBSERVE_WIRING]:-}"
+        fi
+    else
+        wiring="$(dokku config:get "$app" IFRITAH_OPENOBSERVE_WIRING 2>/dev/null || true)"
+    fi
     if [ "$wiring" = "1" ] && [ -n "$network" ] && [ -n "$previous" ]; then
         read -r -a networks <<< "$previous"
         for existing in "${networks[@]}"; do
@@ -1123,10 +1210,17 @@ openobserve_disconnect_running_app() {
 
 openobserve_disable_app() {
     local app="$1" network="$2" marker captured
-    marker="$(dokku config:get "$app" IFRITAH_OPENOBSERVE_WIRING 2>/dev/null || true)"
-    captured="$(dokku config:get "$app" IFRITAH_OPENOBSERVE_NETWORK_CAPTURED 2>/dev/null || true)"
+    declare -A current_cfg=()
+    if dokku_load_app_config "$app" current_cfg; then
+        marker="${current_cfg[IFRITAH_OPENOBSERVE_WIRING]:-}"
+        captured="${current_cfg[IFRITAH_OPENOBSERVE_NETWORK_CAPTURED]:-}"
+    else
+        marker="$(dokku config:get "$app" IFRITAH_OPENOBSERVE_WIRING 2>/dev/null || true)"
+        captured="$(dokku config:get "$app" IFRITAH_OPENOBSERVE_NETWORK_CAPTURED 2>/dev/null || true)"
+    fi
     [ "$marker" = "1" ] || [ "$captured" = "1" ] || return 0
 
+    openobserve_info "removing telemetry wiring from ${app}..."
     if ! openobserve_restore_app_network "$app" "$network"; then
         openobserve_warn \
             "could not remove the approved OpenObserve network from $app; retaining telemetry capture state."
@@ -1164,6 +1258,7 @@ openobserve_reconcile_tenant_apps() {
     local backend_app="${2:-${tenant}-backend}"
     local frontend_app="${3:-${tenant}-frontend}"
     local mode network app component reconcile_failed=0
+    declare -A _oo_app_cfg=()
 
     [ -n "$tenant" ] || return 0
     mode="$(openobserve_telemetry_mode)"
@@ -1201,8 +1296,14 @@ openobserve_reconcile_tenant_apps() {
                     openobserve_warn "app $app does not exist yet; telemetry will be retried on the next lifecycle operation."
                     continue
                 fi
-                openobserve_persist_app_network "$app" "$network" || true
-                openobserve_app_configure "$app" "$component" || true
+                openobserve_info "reconciling ${component} telemetry for ${app}..."
+                if dokku_load_app_config "$app" _oo_app_cfg; then
+                    openobserve_persist_app_network "$app" "$network" _oo_app_cfg || true
+                    openobserve_app_configure "$app" "$component" _oo_app_cfg || true
+                else
+                    openobserve_persist_app_network "$app" "$network" "-" || true
+                    openobserve_app_configure "$app" "$component" "-" || true
+                fi
                 openobserve_connect_running_app "$app" "$network"
             done
             ;;
@@ -1292,6 +1393,14 @@ openobserve_reconcile_zatca_network() {
     return 0
 }
 
+reconcile_progress_log() {
+    if declare -F deployment_log >/dev/null 2>&1 &&
+        [ "${DEPLOY_LOGGING_INITIALIZED:-0}" = "1" ]; then
+        deployment_log INFO "$*"
+    fi
+    printf '[+] %s\n' "$*"
+}
+
 # Reconcile Dokku's persisted public routing for one tenant.
 #
 # Dokku stores domains and config independently from BASE_DOMAIN. Callers that
@@ -1305,6 +1414,7 @@ reconcile_tenant_routing() {
     local frontend_domains backend_domains app_domain api_url
     local frontend_domain_present=false
     local routing_changed=false
+    declare -A frontend_cfg=()
 
     [ -n "$tenant" ] || {
         echo "Tenant name is required for routing reconciliation." >&2
@@ -1318,10 +1428,16 @@ reconcile_tenant_routing() {
     frontend_app="${tenant}-frontend"
     ROUTING_RESTARTED=false
 
+    reconcile_progress_log "Reconciling domains and app config for ${tenant}..."
     frontend_domains="$(dokku domains:report "$frontend_app" --domains-app-vhosts 2>/dev/null || true)"
     backend_domains="$(dokku domains:report "$backend_app" --domains-app-vhosts 2>/dev/null || true)"
-    app_domain="$(dokku config:get "$frontend_app" APP_DOMAIN 2>/dev/null || true)"
-    api_url="$(dokku config:get "$frontend_app" API_URL 2>/dev/null || true)"
+    if dokku_load_app_config "$frontend_app" frontend_cfg; then
+        app_domain="${frontend_cfg[APP_DOMAIN]:-}"
+        api_url="${frontend_cfg[API_URL]:-}"
+    else
+        app_domain="$(dokku config:get "$frontend_app" APP_DOMAIN 2>/dev/null || true)"
+        api_url="$(dokku config:get "$frontend_app" API_URL 2>/dev/null || true)"
+    fi
 
     local domain
     for domain in $frontend_domains; do
@@ -1346,13 +1462,16 @@ reconcile_tenant_routing() {
         API_URL="${public_url_value}/api"
 
     if [ "$routing_changed" = true ] && [ "$restart_mode" != "no-restart" ]; then
+        reconcile_progress_log "Restarting frontend ${frontend_app} to apply routing changes..."
         dokku ps:restart "$frontend_app"
         ROUTING_RESTARTED=true
     fi
 
     # OpenObserve application wiring is opt-in and fail-open. A collector or
     # private-network problem must never prevent routing repair or deployment.
+    reconcile_progress_log "Reconciling OpenObserve telemetry for ${tenant}..."
     openobserve_reconcile_tenant_apps "$tenant" "$backend_app" "$frontend_app" || true
+    reconcile_progress_log "Routing and telemetry reconciliation complete for ${tenant}."
 }
 
 # Resolve the control-plane MySQL account at call time. Helpers are sourced

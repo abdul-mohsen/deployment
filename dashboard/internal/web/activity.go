@@ -3,11 +3,14 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/abdul-mohsen/deployment/dashboard/internal/logbuf"
 	"github.com/abdul-mohsen/deployment/dashboard/internal/logging"
@@ -189,4 +192,65 @@ func (s *server) handleScriptActivity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeActivity(w, activityKey("script", sc.Slug()))
+}
+
+func (s *server) clearActivity(w http.ResponseWriter, key string) {
+	if s.logs != nil {
+		if err := s.logs.Clear(key); err != nil {
+			logger := s.logger
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Error("activity log clear failed", "activity_key", key, logging.ErrorAttr(err))
+			http.Error(w, "failed to clear activity log", http.StatusInternalServerError)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{"cleared": true})
+}
+
+func (s *server) handleTenantActivityClear(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	if !validAppName(name) {
+		http.Error(w, "invalid name", http.StatusBadRequest)
+		return
+	}
+	s.clearActivity(w, activityKey("tenant", name))
+}
+
+func (s *server) handleScriptActivityClear(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	sc := scripts.Find(name)
+	if sc == nil {
+		http.NotFound(w, r)
+		return
+	}
+	s.clearActivity(w, activityKey("script", sc.Slug()))
+}
+
+func (s *server) finishSSERun(
+	w http.ResponseWriter,
+	reqCtx context.Context,
+	runCtx context.Context,
+	keys []string,
+	opLabel string,
+	startedAt time.Time,
+	runErr error,
+) {
+	elapsed := time.Since(startedAt).Round(time.Millisecond)
+	if runErr != nil {
+		if reqErr := reqCtx.Err(); reqErr != nil {
+			s.recordActivities(keys, fmt.Sprintf("[dashboard] stream closed by browser or proxy before script completed (%v, elapsed=%s)", reqErr, elapsed))
+		} else if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			s.recordActivities(keys, fmt.Sprintf("[dashboard] %s timed out after %s", opLabel, elapsed))
+		}
+		s.recordActivities(keys, "ERROR: "+runErr.Error())
+		_ = writeSSEEvent(w, "error", runErr.Error())
+		s.recordActivities(keys, fmt.Sprintf("--- %s failed (%s) ---", opLabel, elapsed))
+	} else {
+		s.recordActivities(keys, fmt.Sprintf("--- %s complete (%s) ---", opLabel, elapsed))
+	}
+	_ = writeSSEEvent(w, "done", "end")
 }

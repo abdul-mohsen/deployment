@@ -349,5 +349,303 @@ grep -Fq 'network disconnect ifritah-observability-openobserve-exporters zatca-c
     || fail "disable reconciliation did not disconnect zatca-daemon from exporters network"
 pass "disabling ZATCA telemetry disconnects both ingest and exporters networks"
 
+# Batched config:show path must avoid per-key config:get calls, handle untrusted
+# values without eval, detect drift, batch disable checks, and leak zero secrets.
+docker() {
+    case "${1:-} ${2:-}" in
+        "network inspect")
+            [ -f "$OPENOBSERVE_NETWORK_STATE" ] || return 1
+            if [[ "$*" == *"--format"* ]]; then
+                printf '%s\n' "${OPENOBSERVE_NETWORK_INTERNAL:-true}"
+            fi
+            ;;
+        "network create")
+            printf 'network create %s\n' "$*" >> "$OPENOBSERVE_TEST_LOG"
+            : > "$OPENOBSERVE_NETWORK_STATE"
+            ;;
+        "network connect"|"network disconnect")
+            printf '%s\n' "$*" >> "$OPENOBSERVE_TEST_LOG"
+            ;;
+        "ps -q")
+            ;;
+        *)
+            ;;
+    esac
+}
+
+TEST_CONFIG=()
+TEST_NETWORKS=(
+    ["acme-backend"]="existing-backend-network"
+    ["acme-frontend"]="existing-frontend-network"
+)
+# Untrusted value with shell metacharacters must remain inert literal data.
+EVAL_CANARY="$scratch/eval-pwned"
+TEST_CONFIG["acme-backend:UNTRUSTED_SHELL_VALUE"]="\$(touch '$EVAL_CANARY') \`touch '$EVAL_CANARY'\` 'single' \"double\" ; echo pwned"
+
+dokku() {
+    local command="${1:-}"
+    shift || true
+    case "$command" in
+        apps:exists)
+            return 0
+            ;;
+        network:report)
+            local app="${1:-}" report_flag="${2:-}"
+            case "$report_flag" in
+                --network-attach-post-deploy|--network-computed-attach-post-deploy)
+                    printf '%s' "${TEST_NETWORKS["$app"]:-}"
+                    ;;
+            esac
+            return 0
+            ;;
+        network:set)
+            local app="$1" key="$2"
+            shift 2
+            TEST_NETWORKS["$app"]="$*"
+            printf 'network:set %s %s %s\n' "$app" "$key" "$*" >> "$OPENOBSERVE_TEST_LOG"
+            return 0
+            ;;
+        config:show)
+            local app="${1:-}" full_key k
+            printf 'config:show %s\n' "$app" >> "$OPENOBSERVE_TEST_LOG"
+            printf '=====> %s env vars\n' "$app"
+            for full_key in "${!TEST_CONFIG[@]}"; do
+                if [[ "$full_key" == "${app}:"* ]]; then
+                    k="${full_key#"${app}:"}"
+                    printf '%-36s %s\n' "${k}:" "${TEST_CONFIG["$full_key"]}"
+                fi
+            done
+            return 0
+            ;;
+        config:get)
+            printf 'config:get %s %s\n' "${1:-}" "${2:-}" >> "$OPENOBSERVE_TEST_LOG"
+            printf '%s' "${TEST_CONFIG["$1:$2"]:-}"
+            return 0
+            ;;
+        config:set)
+            printf 'config:set %s\n' "$*" >> "$OPENOBSERVE_TEST_LOG"
+            [ "${1:-}" = "--no-restart" ] && shift
+            local app="$1" pair key value
+            shift
+            for pair in "$@"; do
+                key="${pair%%=*}"
+                value="${pair#*=}"
+                TEST_CONFIG["$app:$key"]="$value"
+            done
+            return 0
+            ;;
+        config:unset)
+            [ "${1:-}" = "--no-restart" ] && shift
+            local app="$1" key
+            shift
+            for key in "$@"; do
+                unset "TEST_CONFIG[$app:$key]"
+            done
+            printf 'config:unset %s\n' "$*" >> "$OPENOBSERVE_TEST_LOG"
+            return 0
+            ;;
+        ps:restart)
+            printf 'ps:restart %s\n' "$*" >> "$OPENOBSERVE_TEST_LOG"
+            return 0
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+SECRET_OTLP_TOKEN="super-secret-otlp-token-987654321"
+OPENOBSERVE_TENANT_OTLP_TOKEN="$SECRET_OTLP_TOKEN"
+SECRET_OTLP_HEADER="$(openobserve_otlp_headers)"
+OPENOBSERVE_TENANT_TELEMETRY_ENABLED=true
+
+: > "$OPENOBSERVE_TEST_LOG"
+openobserve_reconcile_tenant_apps acme > "$scratch/batch-enable.out" 2>&1
+[ "$(grep -c '^config:show ' "$OPENOBSERVE_TEST_LOG")" -eq 2 ] \
+    || fail "batched enable reconciliation did not use 2 config:show calls (got $(grep -c '^config:show ' "$OPENOBSERVE_TEST_LOG"))"
+[ "$(grep -c '^config:get ' "$OPENOBSERVE_TEST_LOG")" -eq 0 ] \
+    || fail "batched enable reconciliation unexpectedly invoked config:get"
+[ "$(grep -c '^config:set ' "$OPENOBSERVE_TEST_LOG")" -eq 4 ] \
+    || fail "batched enable reconciliation did not capture and configure both apps"
+[ ! -e "$EVAL_CANARY" ] \
+    || fail "batched config:show parser evaluated untrusted shell metacharacters"
+if grep -Fq "$SECRET_OTLP_TOKEN" "$scratch/batch-enable.out"; then
+    fail "batched enable reconciliation leaked raw OTLP/metrics token"
+fi
+if grep -Fq "$SECRET_OTLP_HEADER" "$scratch/batch-enable.out"; then
+    fail "batched enable reconciliation leaked OTLP Authorization header"
+fi
+
+# Steady-state reconciliation must make 2 config:show calls, 0 config:get, 0 config:set.
+: > "$OPENOBSERVE_TEST_LOG"
+openobserve_reconcile_tenant_apps acme > "$scratch/batch-idempotent.out" 2>&1
+[ "$(grep -c '^config:show ' "$OPENOBSERVE_TEST_LOG")" -eq 2 ] \
+    || fail "steady-state reconciliation did not use 2 config:show calls"
+[ "$(grep -c '^config:get ' "$OPENOBSERVE_TEST_LOG")" -eq 0 ] \
+    || fail "steady-state reconciliation unexpectedly invoked config:get"
+[ "$(grep -c '^config:set ' "$OPENOBSERVE_TEST_LOG")" -eq 0 ] \
+    || fail "steady-state reconciliation rewrote unchanged config"
+[ ! -e "$EVAL_CANARY" ] \
+    || fail "steady-state batched config:show parser evaluated untrusted shell metacharacters"
+if grep -Fq "$SECRET_OTLP_TOKEN" "$scratch/batch-idempotent.out"; then
+    fail "steady-state reconciliation leaked raw OTLP/metrics token"
+fi
+
+# Direct openobserve_app_configure must use 1 config:show and 0 config:get calls,
+# and detect drift accurately.
+: > "$OPENOBSERVE_TEST_LOG"
+openobserve_app_configure acme-backend backend >/dev/null 2>&1
+[ "$(grep -c '^config:show ' "$OPENOBSERVE_TEST_LOG")" -eq 1 ] \
+    || fail "direct openobserve_app_configure did not use 1 config:show call"
+[ "$(grep -c '^config:get ' "$OPENOBSERVE_TEST_LOG")" -eq 0 ] \
+    || fail "direct openobserve_app_configure unexpectedly invoked config:get"
+[ "$(grep -c '^config:set ' "$OPENOBSERVE_TEST_LOG")" -eq 0 ] \
+    || fail "direct openobserve_app_configure rewrote unchanged config"
+
+TEST_CONFIG["acme-backend:OTEL_BSP_MAX_QUEUE_SIZE"]="999"
+: > "$OPENOBSERVE_TEST_LOG"
+openobserve_app_configure acme-backend backend >/dev/null 2>&1
+[ "$(grep -c '^config:show ' "$OPENOBSERVE_TEST_LOG")" -eq 1 ] \
+    || fail "drift-check openobserve_app_configure did not use 1 config:show call"
+[ "$(grep -c '^config:get ' "$OPENOBSERVE_TEST_LOG")" -eq 0 ] \
+    || fail "drift-check openobserve_app_configure unexpectedly invoked config:get"
+[ "$(grep -c '^config:set ' "$OPENOBSERVE_TEST_LOG")" -eq 1 ] \
+    || fail "batched openobserve_app_configure failed to detect config drift"
+[ "${TEST_CONFIG["acme-backend:OTEL_BSP_MAX_QUEUE_SIZE"]}" = "2048" ] \
+    || fail "batched openobserve_app_configure did not restore drifted value"
+
+# Batched disable path must also use 1 config:show per app and 0 config:get calls.
+OPENOBSERVE_TENANT_TELEMETRY_ENABLED=false
+: > "$OPENOBSERVE_TEST_LOG"
+openobserve_reconcile_tenant_apps acme > "$scratch/batch-disable.out" 2>&1
+[ "$(grep -c '^config:show ' "$OPENOBSERVE_TEST_LOG")" -eq 2 ] \
+    || fail "batched disable reconciliation did not use 2 config:show calls"
+[ "$(grep -c '^config:get ' "$OPENOBSERVE_TEST_LOG")" -eq 0 ] \
+    || fail "batched disable reconciliation unexpectedly invoked config:get"
+[ "$(grep -c '^config:unset ' "$OPENOBSERVE_TEST_LOG")" -eq 2 ] \
+    || fail "batched disable reconciliation did not unset both apps"
+if grep -Fq "$SECRET_OTLP_TOKEN" "$scratch/batch-disable.out"; then
+    fail "batched disable reconciliation leaked raw OTLP/metrics token"
+fi
+
+: > "$OPENOBSERVE_TEST_LOG"
+openobserve_reconcile_tenant_apps acme >/dev/null 2>&1
+[ "$(grep -c '^config:show ' "$OPENOBSERVE_TEST_LOG")" -eq 2 ] \
+    || fail "idempotent batched disable did not use 2 config:show calls"
+[ "$(grep -c '^config:get ' "$OPENOBSERVE_TEST_LOG")" -eq 0 ] \
+    || fail "idempotent batched disable unexpectedly invoked config:get"
+[ "$(grep -c '^config:unset ' "$OPENOBSERVE_TEST_LOG")" -eq 0 ] \
+    || fail "idempotent batched disable unexpectedly called config:unset"
+pass "batched config:show avoids config:get, ignores untrusted shell chars, detects drift, and leaks no secrets"
+
+# Fallback path: when config:show fails (exit 1), openobserve_app_configure and
+# openobserve_disable_app must fall back cleanly to config:get without ERR traps.
+dokku() {
+    local command="${1:-}"
+    shift || true
+    case "$command" in
+        apps:exists)
+            return 0
+            ;;
+        network:report)
+            local app="${1:-}" report_flag="${2:-}"
+            case "$report_flag" in
+                --network-attach-post-deploy|--network-computed-attach-post-deploy)
+                    printf '%s' "${TEST_NETWORKS["$app"]:-}"
+                    ;;
+            esac
+            return 0
+            ;;
+        network:set)
+            local app="$1" key="$2"
+            shift 2
+            TEST_NETWORKS["$app"]="$*"
+            printf 'network:set %s %s %s\n' "$app" "$key" "$*" >> "$OPENOBSERVE_TEST_LOG"
+            return 0
+            ;;
+        config:show)
+            printf 'config:show %s\n' "${1:-}" >> "$OPENOBSERVE_TEST_LOG"
+            return 1
+            ;;
+        config:get)
+            printf 'config:get %s %s\n' "${1:-}" "${2:-}" >> "$OPENOBSERVE_TEST_LOG"
+            printf '%s' "${TEST_CONFIG["$1:$2"]:-}"
+            return 0
+            ;;
+        config:set)
+            printf 'config:set %s\n' "$*" >> "$OPENOBSERVE_TEST_LOG"
+            [ "${1:-}" = "--no-restart" ] && shift
+            local app="$1" pair key value
+            shift
+            for pair in "$@"; do
+                key="${pair%%=*}"
+                value="${pair#*=}"
+                TEST_CONFIG["$app:$key"]="$value"
+            done
+            return 0
+            ;;
+        config:unset)
+            [ "${1:-}" = "--no-restart" ] && shift
+            local app="$1" key
+            shift
+            for key in "$@"; do
+                unset "TEST_CONFIG[$app:$key]"
+            done
+            printf 'config:unset %s\n' "$*" >> "$OPENOBSERVE_TEST_LOG"
+            return 0
+            ;;
+        ps:restart)
+            printf 'ps:restart %s\n' "$*" >> "$OPENOBSERVE_TEST_LOG"
+            return 0
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+OPENOBSERVE_TENANT_TELEMETRY_ENABLED=true
+: > "$OPENOBSERVE_TEST_LOG"
+openobserve_reconcile_tenant_apps acme > "$scratch/fallback-enable.out" 2>&1
+[ "$(grep -c '^config:show ' "$OPENOBSERVE_TEST_LOG")" -eq 2 ] \
+    || fail "fallback reconciliation made unexpected config:show attempts (got $(grep -c '^config:show ' "$OPENOBSERVE_TEST_LOG"))"
+[ "$(grep -c '^config:get ' "$OPENOBSERVE_TEST_LOG")" -gt 0 ] \
+    || fail "fallback reconciliation did not fall back to config:get"
+[ "$(grep -c '^config:set ' "$OPENOBSERVE_TEST_LOG")" -eq 4 ] \
+    || fail "fallback reconciliation did not capture and configure both apps"
+if grep -Fq "$SECRET_OTLP_TOKEN" "$scratch/fallback-enable.out"; then
+    fail "fallback reconciliation leaked raw OTLP/metrics token"
+fi
+if grep -Fq "$SECRET_OTLP_HEADER" "$scratch/fallback-enable.out"; then
+    fail "fallback reconciliation leaked OTLP Authorization header"
+fi
+
+# Verify idempotent config:get fallback on already-configured app + no ERR trap noise.
+: > "$OPENOBSERVE_TEST_LOG"
+fallback_err_out="$(
+    (
+        set -euo pipefail
+        DEPLOY_LOG_STDERR=1
+        deployment_init_logging
+        openobserve_app_configure acme-backend backend
+    ) 2>&1
+)"
+[ "$(grep -c '^config:get ' "$OPENOBSERVE_TEST_LOG")" -eq 16 ] \
+    || fail "idempotent fallback did not check all 16 backend keys via config:get (got $(grep -c '^config:get ' "$OPENOBSERVE_TEST_LOG"))"
+[ "$(grep -c '^config:set ' "$OPENOBSERVE_TEST_LOG")" -eq 0 ] \
+    || fail "idempotent fallback unexpectedly rewrote unchanged backend config"
+if printf '%s\n' "$fallback_err_out" | grep -Fq 'severity=ERROR'; then
+    fail "config:show fallback triggered spurious ERR trap log: $fallback_err_out"
+fi
+
+OPENOBSERVE_TENANT_TELEMETRY_ENABLED=false
+: > "$OPENOBSERVE_TEST_LOG"
+openobserve_disable_app acme-backend ifritah-observability-openobserve-ingest >/dev/null 2>&1
+[ "$(grep -c '^config:get ' "$OPENOBSERVE_TEST_LOG")" -eq 2 ] \
+    || fail "fallback disable did not check marker/captured via config:get"
+[ "$(grep -c '^config:unset ' "$OPENOBSERVE_TEST_LOG")" -eq 1 ] \
+    || fail "fallback disable did not unset backend config"
+pass "config:show failure cleanly falls back to config:get without ERR noise or secret leaks"
+
 echo
 echo "ALL OPENOBSERVE APPLICATION WIRING TESTS PASSED"

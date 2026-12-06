@@ -135,6 +135,8 @@
   let outputLines = [];
   let outputState = 'idle';
   let activityDirty = false;
+  let clearPromise = null;
+  let outputEpoch = 0;
 
   function emptyMarkup() {
     return '<div id="out-empty" class="terminal-empty">No command output yet. Run this command to see results.</div>';
@@ -151,6 +153,7 @@
 
   function appendLine(line, persist = true, announce = true) {
     const value = window.stripTerminalControls(String(line));
+    if (persist) outputEpoch++;
     outputLines.push(value);
     outputLines = outputLines.slice(-window.DashboardOperation.maxEntries);
     out.querySelector('.terminal-empty')?.remove();
@@ -162,11 +165,41 @@
     if (persist) persistOutput();
   }
 
+  const clearOutBtn = document.getElementById('clear-out');
+  let clearInProgress = false;
+
   function clearOutput() {
-    outputLines = [];
-    out.innerHTML = emptyMarkup();
-    outputStore.clear();
-    setOutputState('idle', 'Ready — run this command to see output.');
+    if (runInProgress || clearInProgress) return clearPromise;
+    clearInProgress = true;
+    const myEpoch = ++outputEpoch;
+    if (clearOutBtn) {
+      clearOutBtn.disabled = true;
+      clearOutBtn.setAttribute('aria-busy', 'true');
+    }
+    const task = (async () => {
+      try {
+        activityDirty = true;
+        try {
+          await fetch('/api/scripts/{{.Slug}}/activity/clear', { method: 'POST' });
+        } catch (_) {
+          // Best-effort server clear; still clear browser-side state below.
+        }
+        if (runInProgress || outputEpoch !== myEpoch) return;
+        outputLines = [];
+        out.innerHTML = emptyMarkup();
+        outputState = window.DashboardOperation.setState(outputPanel, 'idle', 'Ready — run this command to see output.');
+        outputStore.clear();
+      } finally {
+        clearInProgress = false;
+        if (clearPromise === task) clearPromise = null;
+        if (clearOutBtn) {
+          clearOutBtn.disabled = runInProgress;
+          clearOutBtn.setAttribute('aria-busy', String(runInProgress));
+        }
+      }
+    })();
+    clearPromise = task;
+    return task;
   }
 
   function restoreOutput() {
@@ -182,7 +215,9 @@
     setOutputState(recovered, detail);
   }
 
-  document.getElementById('clear-out').onclick = clearOutput;
+  if (clearOutBtn) {
+    clearOutBtn.onclick = () => { void clearOutput(); };
+  }
 
   function setStatus(message, kind) {
     if (!status) return;
@@ -300,21 +335,44 @@
 
   restoreOutput();
 
-  fetch('/api/scripts/{{.Slug}}/activity')
-    .then(response => response.ok ? response.json() : null)
-    .then(data => {
-      if (!data || activityDirty || outputLines.length > 0) return;
+  async function loadScriptActivity(force = false, opts = {}) {
+    if (!force && (activityDirty || outputLines.length > 0)) return false;
+    const preserveState = !!opts.preserveState;
+    const keepExistingIfEmpty = !!opts.keepExistingIfEmpty;
+    const fromDisconnect = !!opts.fromDisconnect;
+    const myEpoch = outputEpoch;
+    try {
+      const response = await fetch('/api/scripts/{{.Slug}}/activity', { cache: 'no-store' });
+      if (!response.ok) return false;
+      const data = await response.json();
+      if (!data) return false;
+      if (clearInProgress || (!fromDisconnect && (runInProgress || outputEpoch !== myEpoch))) return false;
+      if (!force && (activityDirty || outputLines.length > 0)) return false;
       const entries = data.entries || [];
+      if (force && keepExistingIfEmpty && entries.length === 0) return false;
+      if (force) {
+        outputLines = [];
+        out.innerHTML = '';
+      }
       entries.forEach(entry => {
         const at = entry.at ? String(entry.at).replace('T', ' ').replace(/\.\d+Z$/, 'Z') + ' ' : '';
         appendLine(at + (entry.line || ''), false, false);
       });
-      if (entries.length > 0) {
+      if (outputLines.length === 0) {
+        out.innerHTML = emptyMarkup();
+      }
+      persistOutput();
+      if (!preserveState && entries.length > 0) {
         setOutputState('success', 'Loaded saved command activity.');
       }
       out.scrollTop = out.scrollHeight;
-    })
-    .catch(() => {});
+      return entries.length > 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void loadScriptActivity(false);
 
   async function runCommand() {
     if (runInProgress) return;
@@ -328,6 +386,10 @@
       persistOnSubmit();
       const fd = new FormData(form);
       activityDirty = true;
+      outputEpoch++;
+      if (clearPromise) {
+        await clearPromise.catch(() => {});
+      }
       setOutputState('running', 'Running — streaming command output…');
       appendLine('', true, false);
       appendLine('--- run ' + new Date().toISOString() + ' ---', true, false);
@@ -340,8 +402,11 @@
       }, {
         onEvent: event => {
           if (event.type === 'error') {
-            streamError = event.data || 'The command reported a failure.';
-            appendLine('✖ ' + streamError);
+            const detail = (event.data || '').trim() || 'The command reported a failure.';
+            streamError = streamError ? streamError + '\n' + detail : detail;
+            detail.split('\n').forEach((line, idx) => {
+              appendLine(idx === 0 ? '✖ ' + line : '  ' + line);
+            });
           } else if (event.type === 'done') {
             appendLine('');
           } else if (event.data) {
@@ -361,7 +426,17 @@
       }
     } catch (err) {
       const message = err && err.message ? err.message : 'Command failed unexpectedly. Please try again.';
-      appendLine('✖ ' + message);
+      if (err && (err.kind === 'stream' || err.kind === 'closed')) {
+        appendLine('✖ ' + message + ' — reloading server activity log…');
+        const reloaded = await loadScriptActivity(true, {
+          preserveState: true,
+          keepExistingIfEmpty: true,
+          fromDisconnect: true,
+        });
+        if (reloaded) appendLine('✖ ' + message);
+      } else {
+        appendLine('✖ ' + message);
+      }
       setOutputState('failure', 'Failed — ' + message);
       setStatus(message, 'failure');
     } finally {

@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -238,6 +239,23 @@ func (s *Store) Snapshot(key string) []Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.snapshotLocked(key)
+}
+
+// Clear removes all buffered and persisted entries for key.
+// Missing keys and absent files are treated as already cleared.
+func (s *Store) Clear(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dir != "" {
+		if err := os.Remove(s.filePath(key)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove log file: %w", err)
+		}
+	}
+	delete(s.bufs, key)
+	delete(s.heads, key)
+	delete(s.lens, key)
+	delete(s.persisted, key)
+	return nil
 }
 
 // Dump returns the snapshot as a single text blob (for download).

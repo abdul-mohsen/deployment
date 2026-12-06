@@ -18,8 +18,12 @@ Argo-CD-inspired web UI for the Dokku tenants on this server.
   (`Sync NATS`, `Verify ZATCA`), and per-tenant Quick links (`Sync NATS`,
   `Verify NATS`)
 - Command output and tenant activity panels show idle/running/success/failure
-  states and retain the most recent 200 browser-side activity lines across
-  refreshes (an interrupted run is shown as failed)
+  states, retain the most recent 200 browser-side activity lines across
+  refreshes (an interrupted run is shown as failed), support server-backed
+  **Refresh** / **Clear** controls (`POST /api/tenants/{name}/activity/clear`,
+  `POST /api/scripts/{name}/activity/clear`), and emit periodic SSE keepalive
+  heartbeats (`: keepalive`) during long-running operations so reverse proxies
+  do not drop idle streams
 - Command palette (Ctrl/Cmd+K)
 - Single-admin login (bcrypt) with signed cookie session
 - Public `/version` build metadata endpoint and footer identity

@@ -149,7 +149,9 @@ func Router(cfg config.Config, d *dokku.Client, l *logbuf.Store, runner *scripts
 		r.Get("/api/apps", s.handleAPIApps)
 		r.Get("/api/apps/{name}/activity", s.handleAppActivity)
 		r.Get("/api/tenants/{name}/activity", s.handleTenantActivity)
+		r.Post("/api/tenants/{name}/activity/clear", s.handleTenantActivityClear)
 		r.Get("/api/scripts/{name}/activity", s.handleScriptActivity)
+		r.Post("/api/scripts/{name}/activity/clear", s.handleScriptActivityClear)
 		r.Get("/api/status", s.handleAPIStatus)
 		r.Get("/api/image-tags", s.handleImageTags)
 		r.Get("/api/releases", s.handleAPIReleases)
@@ -620,31 +622,20 @@ func (s *server) handleTenantDelete(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-	fmt.Fprintf(w, "data: Deleting tenant %s (apps + DB + storage + backups)...\n\n", tenant)
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
+	_ = writeSSEEvent(w, "", fmt.Sprintf("Deleting tenant %s (apps + DB + storage + backups)...", tenant))
 
 	// remove-tenant.sh <name> --force  (full cleanup is the default since #115)
+	startedAt := time.Now().UTC()
 	argv := []string{tenant, "--force"}
 	activity := activityKey("tenant", tenant)
-	s.recordActivity(activity, fmt.Sprintf("--- delete %s @ %s ---", tenant, time.Now().UTC().Format(time.RFC3339)))
+	s.recordActivity(activity, fmt.Sprintf("--- delete %s @ %s ---", tenant, startedAt.Format(time.RFC3339)))
 	runErr := s.runner.RunWithCallback(ctx, w, "remove-tenant.sh", argv, func(line string) {
 		s.recordActivity(activity, line)
 	})
-	if runErr != nil {
-		s.recordActivity(activity, "ERROR: "+runErr.Error())
-		fmt.Fprintf(w, "event: error\ndata: %s\n\n", runErr.Error())
-		s.recordActivity(activity, "--- delete failed ---")
-	} else {
-		s.recordActivity(activity, "--- delete complete ---")
-	}
 	s.snapshots.RefreshSoon()
-	fmt.Fprint(w, "event: done\ndata: end\n\n")
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
+	s.finishSSERun(w, r.Context(), ctx, []string{activity}, "delete", startedAt, runErr)
 }
 
 func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
@@ -725,6 +716,31 @@ func writeSSEData(w io.Writer, value string) error {
 	}
 	_, err := fmt.Fprint(w, "\n")
 	return err
+}
+
+// writeSSEEvent writes an SSE frame safely for single- or multi-line payloads
+// (including CRLF endings) and flushes the response stream when supported.
+func writeSSEEvent(w io.Writer, eventName, payload string) error {
+	eventName = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(eventName, "\r", ""), "\n", ""))
+	if eventName != "" {
+		if _, err := fmt.Fprintf(w, "event: %s\n", eventName); err != nil {
+			return err
+		}
+	}
+	clean := strings.ReplaceAll(ansi.Strip(payload), "\r\n", "\n")
+	clean = strings.ReplaceAll(clean, "\r", "\n")
+	for _, line := range strings.Split(clean, "\n") {
+		if _, err := fmt.Fprintf(w, "data: %s\n", line); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprint(w, "\n"); err != nil {
+		return err
+	}
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	return nil
 }
 
 func (s *server) handleAPIApps(w http.ResponseWriter, r *http.Request) {
@@ -1397,16 +1413,14 @@ func (s *server) handleScriptRun(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	fmt.Fprintf(w, "data: $ bash scripts/deployctl.sh %s %s\n\n", sc.ControlCommand(), strings.Join(displayArgv(sc, argv), " "))
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
+	command := "$ bash scripts/deployctl.sh " + sc.ControlCommand() + " " + strings.Join(displayArgv(sc, argv), " ")
+	_ = writeSSEEvent(w, "", command)
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
 	defer cancel()
+	startedAt := time.Now().UTC()
 	activityKeys := scriptActivityKeys(sc, r.PostForm)
-	command := "$ bash scripts/deployctl.sh " + sc.ControlCommand() + " " + strings.Join(displayArgv(sc, argv), " ")
-	s.recordActivities(activityKeys, fmt.Sprintf("--- run %s @ %s ---", sc.Slug(), time.Now().UTC().Format(time.RFC3339)))
+	s.recordActivities(activityKeys, fmt.Sprintf("--- run %s @ %s ---", sc.Slug(), startedAt.Format(time.RFC3339)))
 	s.recordActivities(activityKeys, command)
 	runErr := s.runner.RunWithCallback(ctx, w, sc.Name, argv, func(line string) {
 		s.recordActivities(activityKeys, line)
@@ -1415,17 +1429,7 @@ func (s *server) handleScriptRun(w http.ResponseWriter, r *http.Request) {
 		s.recordOperation(tenant+"-backend", sc.Slug(), runErr)
 		s.recordOperation(tenant+"-frontend", sc.Slug(), runErr)
 	}
-	if runErr != nil {
-		s.recordActivities(activityKeys, "ERROR: "+runErr.Error())
-		fmt.Fprintf(w, "event: error\ndata: %s\n\n", runErr.Error())
-		s.recordActivities(activityKeys, "--- run failed ---")
-	} else {
-		s.recordActivities(activityKeys, "--- run complete ---")
-	}
-	fmt.Fprint(w, "event: done\ndata: end\n\n")
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
+	s.finishSSERun(w, r.Context(), ctx, activityKeys, "run "+sc.Slug(), startedAt, runErr)
 }
 
 func (s *server) normalizeImageSelection(ctx context.Context, sc *scripts.Script, form url.Values) (url.Values, error) {

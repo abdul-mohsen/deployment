@@ -71,9 +71,14 @@
       let eventType = 'message';
       const dataLines = [];
       let fieldCount = 0;
+      let sawComment = false;
 
       for (const line of lines) {
-        if (!line || line.startsWith(':')) continue;
+        if (!line) continue;
+        if (line.startsWith(':')) {
+          sawComment = true;
+          continue;
+        }
         const separator = line.indexOf(':');
         if (separator < 0) {
           throw new CommandRunError('malformed', MALFORMED_ERROR);
@@ -93,11 +98,16 @@
         // affect command output.
       }
 
-      if (!fieldCount) return;
+      if (!fieldCount) {
+        if (sawComment) handlers.onKeepalive?.();
+        return;
+      }
       const data = dataLines.join('\n');
       if (eventType === 'error') {
         sawError = true;
-        errorData = data;
+        if (data) {
+          errorData = errorData ? errorData + '\n' + data : data;
+        }
       } else if (eventType === 'done') {
         sawDone = true;
       }
@@ -112,8 +122,9 @@
         let chunk;
         try {
           chunk = await reader.read();
-        } catch (_) {
-          throw new CommandRunError('stream', STREAM_ERROR);
+        } catch (readErr) {
+          const detail = readErr && readErr.message ? ' (' + readErr.message + ')' : '';
+          throw new CommandRunError('stream', STREAM_ERROR + detail);
         }
         if (!chunk || typeof chunk !== 'object') {
           throw new CommandRunError('stream', STREAM_ERROR);
@@ -133,11 +144,17 @@
 
       buffer += normalizeLineEndings(decoder.decode());
       if (buffer.trim()) {
-        throw new CommandRunError('malformed', MALFORMED_ERROR);
+        const trailingLines = buffer.split('\n').filter(Boolean);
+        if (trailingLines.every(line => line.startsWith(':'))) {
+          handlers.onKeepalive?.();
+        } else {
+          throw new CommandRunError('malformed', MALFORMED_ERROR);
+        }
       }
     } catch (err) {
       if (err instanceof CommandRunError) throw err;
-      throw new CommandRunError('stream', STREAM_ERROR);
+      const detail = err && err.message ? ' (' + err.message + ')' : '';
+      throw new CommandRunError('stream', STREAM_ERROR + detail);
     } finally {
       try {
         reader.releaseLock?.();

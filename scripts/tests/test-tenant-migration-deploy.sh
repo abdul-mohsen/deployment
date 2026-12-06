@@ -19,7 +19,7 @@ deploy_line="$(grep -n 'deploy_component backend "\$BACKEND_IMAGE"' "$UPDATE" | 
 [ "$backup_line" -lt "$schema_line" ] || fail "goose runs before the verified backup"
 [ "$schema_line" -lt "$deploy_line" ] || fail "image swap runs before goose"
 sed -n "${schema_line},$((deploy_line - 1))p" "$UPDATE" |
-    grep -q -- '--backend-image "\$BACKEND_IMAGE"' \
+    grep -q -- '--backend-image "\$resolved_ref"' \
     || fail "update migration does not use the target backend image"
 pass "update order is verified backup, goose (init-tenant-db --schema-only), image swap"
 
@@ -45,13 +45,13 @@ pass "create-tenant preserves verified backup, goose, image swap order"
 
 fleet_backup_line="$(grep -n 'create_verified_tenant_db_backup "\$tenant"' scripts/deploy-all.sh | head -1 | cut -d: -f1)"
 fleet_schema_line="$(grep -n 'init-tenant-db.sh" "\$tenant" --schema-only' scripts/deploy-all.sh | head -1 | cut -d: -f1)"
-fleet_deploy_line="$(grep -n 'dokku_git_from_image "\$app" "\$image"' scripts/deploy-all.sh | head -1 | cut -d: -f1)"
+fleet_deploy_line="$(grep -n 'dokku_git_from_image "\$app" "\$resolved_ref"' scripts/deploy-all.sh | head -1 | cut -d: -f1)"
 [ -n "$fleet_backup_line" ] && [ -n "$fleet_schema_line" ] && [ -n "$fleet_deploy_line" ] \
     || fail "deploy-all is missing backup, goose, or image swap"
 [ "$fleet_backup_line" -lt "$fleet_schema_line" ] &&
     [ "$fleet_schema_line" -lt "$fleet_deploy_line" ] \
     || fail "deploy-all migration order is unsafe"
-grep -q -- '--backend-image "\$image"' scripts/deploy-all.sh \
+grep -q -- '--backend-image "\$resolved_ref"' scripts/deploy-all.sh \
     || fail "deploy-all migration does not use the target backend image"
 pass "deploy-all preserves verified backup, goose, image swap order"
 

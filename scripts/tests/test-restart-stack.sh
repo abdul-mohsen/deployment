@@ -434,7 +434,7 @@ grep -q 'tenant_registry_key "\$TENANT_DB_NAME"' scripts/init-tenant-db.sh \
     || FAIL "init-tenant-db must seed company.tenant_key from zatca_master.tenant"
 grep -q 'IMAGE_PULL_POLICY="${IMAGE_PULL_POLICY:-always}"' scripts/deploy-all.sh \
     && grep -q 'docker pull "\$image"' scripts/deploy-all.sh \
-    && grep -q 'dokku_git_from_image "\$app" "\$image"' scripts/deploy-all.sh \
+    && grep -q 'dokku_git_from_image "\$app" "\$resolved_ref"' scripts/deploy-all.sh \
     && grep -q 'No changes detected' scripts/lib.sh \
     && PASS "deploy-all refreshes image and rebuilds same-ref deploys" \
     || FAIL "deploy-all must pull image and handle same-ref git:from-image deploys"

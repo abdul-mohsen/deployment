@@ -84,6 +84,9 @@ DB_BACKUP_ARTIFACT=""
 declare -a ENV_VARS=()
 declare -A COMPONENT_IDENTITY=()
 declare -A COMPONENT_SOURCE=()
+declare -A COMPONENT_RESOLVED_REF=()
+declare -A COMPONENT_IMAGE_ID=()
+declare -A PULLED_IMAGES=()
 declare -A PREVIOUS_IMAGE=()
 declare -A PREVIOUS_CONFIG=()
 declare -A PREVIOUS_DB_IDENTITY=()
@@ -99,17 +102,19 @@ RUNTIME_IDENTITY_KEYS=(
 
 ensure_update_image_available() {
     local image="$1"
+    if [ -n "${PULLED_IMAGES[$image]+x}" ]; then
+        return 0
+    fi
     case "$IMAGE_PULL_POLICY" in
         always)
             log "Pulling image: $image"
-            docker pull "$image" >/dev/null
+            docker pull "$image" >/dev/null || return 1
             ;;
         missing)
-            if docker image inspect "$image" >/dev/null 2>&1; then
-                return 0
+            if ! docker image inspect "$image" >/dev/null 2>&1; then
+                log "Pulling image: $image"
+                docker pull "$image" >/dev/null || return 1
             fi
-            log "Pulling image: $image"
-            docker pull "$image" >/dev/null
             ;;
         never)
             if ! docker image inspect "$image" >/dev/null 2>&1; then
@@ -122,6 +127,7 @@ ensure_update_image_available() {
             return 1
             ;;
     esac
+    PULLED_IMAGES["$image"]=1
 }
 
 image_tag() {
@@ -207,6 +213,14 @@ current_app_image() {
 
 capture_runtime_config() {
     local app="$1" key value configured_key configured_keys_output
+    declare -A loaded_config=()
+    if declare -F dokku_load_app_config >/dev/null 2>&1 &&
+        dokku_load_app_config "$app" loaded_config; then
+        for key in "${RUNTIME_IDENTITY_KEYS[@]}"; do
+            PREVIOUS_CONFIG["$app:$key"]="${loaded_config[$key]:-}"
+        done
+        return 0
+    fi
     declare -A configured_keys=()
     if ! configured_keys_output="$(dokku config:keys "$app" 2>/dev/null)"; then
         error "Failed to read current runtime identity keys for ${app}."
@@ -268,7 +282,10 @@ record_failure() {
         digest="${TAB_FIELDS[7]-}"
         built_at="${TAB_FIELDS[8]-}"
     fi
-    local resolved_ref="${requested%@*}@${digest}"
+    local resolved_ref="${COMPONENT_RESOLVED_REF[$component]:-}"
+    if [ -z "$resolved_ref" ] && [ -n "$digest" ]; then
+        resolved_ref="${requested%@*}@${digest}"
+    fi
     split_tab_fields "${PREVIOUS_DB_IDENTITY[$component]:-}"
     previous_ref="$(provenance_previous_image_ref "${TAB_FIELDS[0]-}" "${TAB_FIELDS[1]-}" \
         "${PREVIOUS_IMAGE[$component]:-}" || true)"
@@ -383,6 +400,7 @@ restore_previous_identity() {
 
 verify_component() {
     local component="$1" app="$2" values="$3"
+    local expected_image_id="${4:-${COMPONENT_IMAGE_ID[$component]:-}}"
     local channel version commit_sha commit_short workflow workflow_url image_ref digest built_at
     local failure_reason=""
     split_tab_fields "$values"
@@ -398,7 +416,7 @@ verify_component() {
     local attempt
     for ((attempt=1; attempt<=VERIFY_RETRIES; attempt++)); do
         if verify_runtime_identity "$app" "$version" "$commit_sha" "$digest" \
-            "$image_ref" "$channel" "$workflow" "$workflow_url" "$built_at"; then
+            "$image_ref" "$channel" "$workflow" "$workflow_url" "$built_at" "$expected_image_id"; then
             local health_path="/"
             [ "$component" = "backend" ] && health_path="/healthz"
             if wait_for_runtime_health "$app" "$health_path" 1 0; then
@@ -417,6 +435,8 @@ verify_component() {
 deploy_component() {
     local component="$1" image="$2" app="${TENANT_NAME}-${1}"
     local values="${COMPONENT_IDENTITY[$component]}"
+    local resolved_ref="${COMPONENT_RESOLVED_REF[$component]:-}"
+    local expected_image_id="${COMPONENT_IMAGE_ID[$component]:-}"
     local channel version commit_sha commit_short workflow workflow_url image_ref digest built_at
     local previous_digest
     split_tab_fields "$values"
@@ -431,7 +451,11 @@ deploy_component() {
     built_at="${TAB_FIELDS[8]-}"
     split_tab_fields "${PREVIOUS_DB_IDENTITY[$component]:-}"
     previous_digest="${TAB_FIELDS[1]-}"
-    local resolved_ref="${image%@*}@${digest}"
+    if [ -z "$resolved_ref" ]; then
+        error "${app}: ${component} image did not resolve to an immutable reference before runtime deployment."
+        record_failure "$component" "$image" "image did not resolve to an immutable reference"
+        return 1
+    fi
 
     if ! tenant_record_audit "$TENANT_NAME" "$component" "$image" "$resolved_ref" "$digest" \
         "$channel" "$version" "$commit_sha" "$commit_short" "$workflow" "$workflow_url" "$built_at" \
@@ -442,7 +466,7 @@ deploy_component() {
         record_failure "$component" "$image" "deployment audit start failed"
         return 1
     fi
-    log "Deploying ${component}: ${image} (${digest})"
+    log "Deploying ${component}: ${resolved_ref}"
     if ! dokku config:set --no-restart "$app" \
         APP_VERSION="$version" \
         APP_COMMIT="$commit_sha" \
@@ -476,7 +500,7 @@ deploy_component() {
         return 1
     fi
     log "Swapping ${component} image for ${app}..."
-    if ! dokku_git_from_image "$app" "$image"; then
+    if ! dokku_git_from_image "$app" "$resolved_ref"; then
         record_failure "$component" "$image" "Dokku image swap failed"
         if ! rollback_component "$component"; then
             error "${app}: failed to restore prior identity after image swap failure"
@@ -484,8 +508,8 @@ deploy_component() {
         return 1
     fi
     log "Verifying ${component} runtime identity and health for ${app}..."
-    if ! verify_component "$component" "$app" "$values"; then
-        record_failure "$component" "$image" "post-deploy /version identity verification failed"
+    if ! verify_component "$component" "$app" "$values" "$expected_image_id"; then
+        record_failure "$component" "$image" "${RUNTIME_IDENTITY_DIAGNOSTIC:-post-deploy /version identity verification failed}"
         if ! rollback_component "$component"; then
             error "${app}: failed to restore prior identity after verification failure"
         fi
@@ -633,13 +657,18 @@ for component in backend frontend; do
     fi
     PREVIOUS_DB_IDENTITY["$component"]="$previous_identity"
     split_tab_fields "$previous_identity"
-    previous_observed_image="$(current_app_image "$app" || true)"
+    previous_observed_image=""
     if ! previous_image="$(provenance_previous_image_ref \
         "${TAB_FIELDS[0]-}" "${TAB_FIELDS[1]-}" \
-        "${PREVIOUS_CONFIG["$app:APP_IMAGE_RESOLVED_REF"]:-}" \
-        "$previous_observed_image")"; then
-        error "${app}: failed to capture an immutable current image identity"
-        exit 1
+        "${PREVIOUS_CONFIG["$app:APP_IMAGE_RESOLVED_REF"]:-}")"; then
+        previous_observed_image="$(current_app_image "$app" || true)"
+        if ! previous_image="$(provenance_previous_image_ref \
+            "${TAB_FIELDS[0]-}" "${TAB_FIELDS[1]-}" \
+            "${PREVIOUS_CONFIG["$app:APP_IMAGE_RESOLVED_REF"]:-}" \
+            "$previous_observed_image")"; then
+            error "${app}: failed to capture an immutable current image identity"
+            exit 1
+        fi
     fi
     PREVIOUS_IMAGE["$component"]="$previous_image"
     if ! ensure_update_image_available "$image"; then
@@ -651,11 +680,24 @@ for component in backend frontend; do
         record_failure "$component" "$image" "missing or inconsistent OCI BuildIdentity labels"
         exit 1
     fi
+    if [ -z "$BUILD_RESOLVED_REF" ]; then
+        error "${image}: image did not resolve to an immutable reference"
+        record_failure "$component" "$image" "image did not resolve to an immutable reference"
+        exit 1
+    fi
     COMPONENT_IDENTITY["$component"]="$(provenance_identity_tsv)"
     COMPONENT_SOURCE["$component"]="$BUILD_SOURCE"
+    COMPONENT_RESOLVED_REF["$component"]="$BUILD_RESOLVED_REF"
+    COMPONENT_IMAGE_ID["$component"]="$BUILD_IMAGE_ID"
 done
 
 if [ -n "$BACKEND_IMAGE" ]; then
+    resolved_ref="${COMPONENT_RESOLVED_REF[backend]:-}"
+    if [ -z "$resolved_ref" ]; then
+        error "Backend image did not resolve to an immutable reference before migrations."
+        record_failure backend "$BACKEND_IMAGE" "backend image did not resolve to an immutable reference"
+        exit 1
+    fi
     log "Creating verified pre-migration database backup for ${TENANT_NAME}"
     if ! DB_BACKUP_INFO="$(create_verified_tenant_db_backup "$TENANT_NAME" "$CONFIG_FILE")"; then
         error "Verified tenant DB backup could not be created; refusing migrations and image swap."
@@ -671,9 +713,9 @@ if [ -n "$BACKEND_IMAGE" ]; then
         exit 1
     fi
     log "Verified DB backup: ${DB_BACKUP_ID}"
-    log "Replaying schema/migrations from ${BACKEND_IMAGE} before backend swap"
+    log "Replaying schema/migrations from ${resolved_ref} before backend swap"
     if ! "$SCRIPT_DIR/init-tenant-db.sh" "$TENANT_NAME" \
-        --schema-only --backend-image "$BACKEND_IMAGE" --config "$CONFIG_FILE"; then
+        --schema-only --backend-image "$resolved_ref" --config "$CONFIG_FILE"; then
         error "Migration replay failed; refusing to swap the backend image."
         error "Restore verified backup ${DB_BACKUP_ID} (${DB_BACKUP_ARTIFACT}) before retrying."
         record_failure backend "$BACKEND_IMAGE" \

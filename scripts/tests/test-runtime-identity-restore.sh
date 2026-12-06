@@ -109,6 +109,92 @@ for file in scripts/create-tenant.sh scripts/update-tenant.sh scripts/deploy-all
 done
 pass "missing runtime identity keys are recorded as unset"
 
+echo "=== capture_runtime_config batches via dokku config:show when supported ==="
+batch_scratch="$REPO_DIR/.test-runtime-identity-restore.$$"
+mkdir -p "$batch_scratch"
+trap 'rm -rf "$batch_scratch"' EXIT
+BATCH_CALL_LOG="$batch_scratch/dokku.log"
+RUNTIME_IDENTITY_KEYS=(APP_VERSION APP_IMAGE_RESOLVED_REF APP_WORKFLOW_RUN_URL)
+for file in scripts/update-tenant.sh scripts/deploy-all.sh; do
+    unset PREVIOUS_CONFIG
+    declare -A PREVIOUS_CONFIG=()
+    load_function capture_runtime_config "$file"
+    : > "$BATCH_CALL_LOG"
+    dokku() {
+        printf '%s\n' "$1" >> "$BATCH_CALL_LOG"
+        case "$1" in
+            config:show)
+                printf '=====> %s env vars\n' "$2"
+                printf 'APP_VERSION:             v2.3.4\n'
+                printf 'APP_IMAGE_RESOLVED_REF:  example/api@sha256:1111111111111111111111111111111111111111111111111111111111111111\n'
+                printf 'UNRELATED_KEY:           ignored-value\n'
+                ;;
+            config:keys|config:get)
+                return 99
+                ;;
+            *)
+                return 0
+                ;;
+        esac
+    }
+    if ! capture_runtime_config test-app; then
+        fail "$file failed batched capture_runtime_config via config:show"
+    fi
+    show_calls="$(grep -cx 'config:show' "$BATCH_CALL_LOG" || true)"
+    keys_calls="$(grep -cx 'config:keys' "$BATCH_CALL_LOG" || true)"
+    get_calls="$(grep -cx 'config:get' "$BATCH_CALL_LOG" || true)"
+    [ "$show_calls" -eq 1 ] ||
+        fail "$file made $show_calls config:show calls (expected 1)"
+    [ "$keys_calls" -eq 0 ] ||
+        fail "$file unexpectedly called config:keys when config:show succeeded"
+    [ "$get_calls" -eq 0 ] ||
+        fail "$file unexpectedly called config:get when config:show succeeded"
+    [ "${PREVIOUS_CONFIG["test-app:APP_VERSION"]}" = "v2.3.4" ] ||
+        fail "$file did not parse APP_VERSION from batched config:show"
+    [ "${PREVIOUS_CONFIG["test-app:APP_IMAGE_RESOLVED_REF"]}" = "example/api@sha256:1111111111111111111111111111111111111111111111111111111111111111" ] ||
+        fail "$file did not parse APP_IMAGE_RESOLVED_REF from batched config:show"
+    [ "${PREVIOUS_CONFIG["test-app:APP_WORKFLOW_RUN_URL"]+set}" = "set" ] ||
+        fail "$file did not record missing key as set/empty under batched config:show"
+    [ -z "${PREVIOUS_CONFIG["test-app:APP_WORKFLOW_RUN_URL"]}" ] ||
+        fail "$file recorded non-empty value for absent key under batched config:show"
+
+    # Non-zero config:show exit must fall back cleanly to config:keys + config:get.
+    unset PREVIOUS_CONFIG
+    declare -A PREVIOUS_CONFIG=()
+    : > "$BATCH_CALL_LOG"
+    dokku() {
+        printf '%s\n' "$1" >> "$BATCH_CALL_LOG"
+        case "$1" in
+            config:show)
+                return 1
+                ;;
+            config:keys)
+                printf 'APP_VERSION\n'
+                ;;
+            config:get)
+                [ "$3" = "APP_VERSION" ] || return 17
+                printf 'fallback-v2.3.4\n'
+                ;;
+            *)
+                return 0
+                ;;
+        esac
+    }
+    if ! capture_runtime_config test-app; then
+        fail "$file failed fallback capture_runtime_config when config:show errored"
+    fi
+    show_calls="$(grep -cx 'config:show' "$BATCH_CALL_LOG" || true)"
+    keys_calls="$(grep -cx 'config:keys' "$BATCH_CALL_LOG" || true)"
+    get_calls="$(grep -cx 'config:get' "$BATCH_CALL_LOG" || true)"
+    [ "$show_calls" -eq 1 ] && [ "$keys_calls" -eq 1 ] && [ "$get_calls" -eq 1 ] ||
+        fail "$file fallback call counts unexpected (show=$show_calls keys=$keys_calls get=$get_calls)"
+    [ "${PREVIOUS_CONFIG["test-app:APP_VERSION"]}" = "fallback-v2.3.4" ] ||
+        fail "$file fallback did not capture APP_VERSION"
+    [ -z "${PREVIOUS_CONFIG["test-app:APP_WORKFLOW_RUN_URL"]}" ] ||
+        fail "$file fallback did not record missing key as empty"
+done
+pass "capture_runtime_config uses batched config:show with clean config:keys/config:get fallback"
+
 error() { :; }
 RUNTIME_IDENTITY_KEYS=(APP_WORKFLOW_RUN_URL)
 for file in scripts/create-tenant.sh scripts/update-tenant.sh scripts/deploy-all.sh; do

@@ -156,8 +156,6 @@ deploy_one() {
         ensure_dokku_host_gateway "$app" || return 1
     fi
 
-    previous_observed_image="$(dokku git:report "$app" 2>/dev/null |
-        awk -F': ' 'tolower($1) ~ /source-image/ {print $2; exit}' || true)"
     if ! capture_runtime_config "$app"; then
         error "${app}: failed to capture current runtime identity"
         return 1
@@ -168,13 +166,24 @@ deploy_one() {
     fi
     split_tab_fields "$previous_identity"
     local previous_digest="${TAB_FIELDS[1]-}"
-    local resolved_ref="${image%@*}@${BUILD_DIGEST}"
+    local resolved_ref="$BUILD_RESOLVED_REF"
+    if [ -z "$resolved_ref" ]; then
+        error "${app}: image did not resolve to an immutable reference before deployment"
+        return 1
+    fi
+    previous_observed_image=""
     if ! previous_image="$(provenance_previous_image_ref \
         "${TAB_FIELDS[0]-}" "${TAB_FIELDS[1]-}" \
-        "${PREVIOUS_CONFIG["$app:APP_IMAGE_RESOLVED_REF"]:-}" \
-        "$previous_observed_image")"; then
-        error "${app}: failed to capture an immutable current image identity"
-        return 1
+        "${PREVIOUS_CONFIG["$app:APP_IMAGE_RESOLVED_REF"]:-}")"; then
+        previous_observed_image="$(dokku git:report "$app" 2>/dev/null |
+            awk -F': ' 'tolower($1) ~ /source-image/ {print $2; exit}' || true)"
+        if ! previous_image="$(provenance_previous_image_ref \
+            "${TAB_FIELDS[0]-}" "${TAB_FIELDS[1]-}" \
+            "${PREVIOUS_CONFIG["$app:APP_IMAGE_RESOLVED_REF"]:-}" \
+            "$previous_observed_image")"; then
+            error "${app}: failed to capture an immutable current image identity"
+            return 1
+        fi
     fi
 
     if [ "$APP_TYPE" = "backend" ]; then
@@ -209,7 +218,7 @@ deploy_one() {
         migrations_attempted=true
         log "  Running goose migrations on ${tenant} before image swap"
         if ! "$SCRIPT_DIR/init-tenant-db.sh" "$tenant" --schema-only \
-            --backend-image "$image" --config "$CONFIG_FILE"; then
+            --backend-image "$resolved_ref" --config "$CONFIG_FILE"; then
             error "  Migration failed on ${app}; refusing image swap. Restore backup ${backup_id} before retry."
             tenant_record_failure "$tenant" "$APP_TYPE" \
                 "migration replay failed; restore pre-migration backup before retry" 2>/dev/null || true
@@ -223,7 +232,6 @@ deploy_one() {
         fi
     fi
 
-    local resolved_ref="${image%@*}@${BUILD_DIGEST}"
     local -a nats_env=()
     if [ "$APP_TYPE" = "backend" ]; then
         nats_env=(
@@ -253,7 +261,8 @@ deploy_one() {
             APP_IMAGE_REF="$BUILD_IMAGE_REF" \
             APP_IMAGE_DIGEST="$BUILD_DIGEST" \
             APP_IMAGE_RESOLVED_REF="$resolved_ref" \
-            APP_DEPLOYED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"; then
+            APP_DEPLOYED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >/dev/null 2>&1; then
+        error "${app}: failed to set runtime identity"
         if ! restore_runtime_config "$app"; then
             error "${app}: failed to restore runtime identity after config failure"
         fi
@@ -269,7 +278,7 @@ deploy_one() {
         return 1
     fi
 
-    if ! dokku_git_from_image "$app" "$image"; then
+    if ! dokku_git_from_image "$app" "$resolved_ref"; then
         if [ "$migrations_attempted" = true ]; then
             if ! restore_runtime_config "$app"; then
                 error "${app}: failed to restore runtime identity after image swap failure"
@@ -293,7 +302,7 @@ deploy_one() {
     for ((attempt=1; attempt<=VERIFY_RETRIES; attempt++)); do
         if verify_runtime_identity "$app" "$BUILD_VERSION" "$BUILD_COMMIT" \
             "$BUILD_DIGEST" "$BUILD_IMAGE_REF" "$BUILD_CHANNEL" \
-            "$BUILD_WORKFLOW_RUN_ID" "$BUILD_WORKFLOW_RUN_URL" "$BUILD_BUILT_AT"; then
+            "$BUILD_WORKFLOW_RUN_ID" "$BUILD_WORKFLOW_RUN_URL" "$BUILD_BUILT_AT" "$BUILD_IMAGE_ID"; then
             break
         fi
         if [ "$attempt" -eq "$VERIFY_RETRIES" ]; then
@@ -367,6 +376,14 @@ deploy_one() {
 
 capture_runtime_config() {
     local app="$1" key value configured_key configured_keys_output
+    declare -A loaded_config=()
+    if declare -F dokku_load_app_config >/dev/null 2>&1 &&
+        dokku_load_app_config "$app" loaded_config; then
+        for key in "${RUNTIME_IDENTITY_KEYS[@]}"; do
+            PREVIOUS_CONFIG["$app:$key"]="${loaded_config[$key]:-}"
+        done
+        return 0
+    fi
     declare -A configured_keys=()
     if ! configured_keys_output="$(dokku config:keys "$app" 2>/dev/null)"; then
         error "Failed to read current runtime identity keys for ${app}."
@@ -538,6 +555,10 @@ if ! ensure_deployment_state_schema; then
 fi
 if ! resolve_build_identity "$IMAGE"; then
     error "Image is missing or has inconsistent OCI BuildIdentity labels: $IMAGE"
+    exit 1
+fi
+if [ -z "$BUILD_RESOLVED_REF" ]; then
+    error "Image did not resolve to an immutable reference: $IMAGE"
     exit 1
 fi
 

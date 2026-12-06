@@ -19,6 +19,8 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/abdul-mohsen/deployment/dashboard/internal/ansi"
 	"github.com/abdul-mohsen/deployment/dashboard/internal/buildinfo"
@@ -905,15 +907,32 @@ func Find(name string) *Script {
 	return nil
 }
 
+const defaultHeartbeatInterval = 15 * time.Second
+
+type exitStatusError struct {
+	code int
+	err  *exec.ExitError
+}
+
+func (e *exitStatusError) Error() string {
+	return fmt.Sprintf("command exited with status %d", e.code)
+}
+
+func (e *exitStatusError) Unwrap() error {
+	return e.err
+}
+
 // Runner executes scripts in a one-shot sidecar container so the dashboard
 // image doesn't need bash / mysql-client / curl installed locally.
 type Runner struct {
-	dockerBin       string
-	runnerImage     string // e.g. "mysql:8.0" — has bash, curl, mysql client
-	scriptsHostPath string // host path to /opt/deployment (mounted into runner)
-	configFile      string // optional --config path inside runner
-	backupDir       string // host path to backup dir (mounted rw so scripts can write)
-	storageRoot     string // host path to persistent tenant files (mounted rw)
+	dockerBin         string
+	runnerImage       string // e.g. "mysql:8.0" — has bash, curl, mysql client
+	scriptsHostPath   string // host path to /opt/deployment (mounted into runner)
+	configFile        string // optional --config path inside runner
+	backupDir         string // host path to backup dir (mounted rw so scripts can write)
+	storageRoot       string // host path to persistent tenant files (mounted rw)
+	heartbeatInterval time.Duration
+	commandContext    func(ctx context.Context, name string, args ...string) *exec.Cmd
 }
 
 // NewRunner builds a runner. scriptsHostPath is the path on the docker
@@ -923,11 +942,19 @@ func NewRunner(dockerBin, runnerImage, scriptsHostPath, configFile string) *Runn
 		runnerImage = "dokku/dokku:latest"
 	}
 	return &Runner{
-		dockerBin:       dockerBin,
-		runnerImage:     runnerImage,
-		scriptsHostPath: scriptsHostPath,
-		configFile:      configFile,
+		dockerBin:         dockerBin,
+		runnerImage:       runnerImage,
+		scriptsHostPath:   scriptsHostPath,
+		configFile:        configFile,
+		heartbeatInterval: defaultHeartbeatInterval,
 	}
+}
+
+// SetHeartbeatInterval configures how often SSE `: keepalive` comments are
+// emitted during silent stretches while a script runs. A zero duration uses
+// the default (15s); a negative duration disables keepalives.
+func (r *Runner) SetHeartbeatInterval(d time.Duration) {
+	r.heartbeatInterval = d
 }
 
 // SetBackupDir configures the host path for tenant backups.
@@ -1093,13 +1120,62 @@ func (r *Runner) RunWithCallback(ctx context.Context, w io.Writer, scriptName st
 	if err != nil {
 		return err
 	}
+	if w == nil {
+		w = io.Discard
+	}
+
+	var (
+		writeMu        sync.Mutex
+		callbackMu     sync.Mutex
+		streamErr      error
+		wroteSinceTick bool
+		streamErrOnce  sync.Once
+	)
+	emitLine := func(line string) {
+		if onLine == nil {
+			return
+		}
+		callbackMu.Lock()
+		onLine(line)
+		callbackMu.Unlock()
+	}
+	reportStreamErr := func(werr error) {
+		if werr == nil {
+			return
+		}
+		streamErrOnce.Do(func() {
+			emitLine(fmt.Sprintf("[dashboard] output stream interrupted: %v", werr))
+		})
+	}
+	writeData := func(line string) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if streamErr != nil {
+			return streamErr
+		}
+		for _, part := range strings.Split(line, "\n") {
+			if _, werr := fmt.Fprintf(w, "data: %s\n", part); werr != nil {
+				streamErr = werr
+				return werr
+			}
+		}
+		if _, werr := io.WriteString(w, "\n"); werr != nil {
+			streamErr = werr
+			return werr
+		}
+		if f, ok := w.(interface{ Flush() }); ok {
+			f.Flush()
+		}
+		wroteSinceTick = true
+		return nil
+	}
+
 	for _, warning := range argWarnings {
 		line := "WARNING: " + warning
-		if onLine != nil {
-			onLine(line)
-		}
-		if _, werr := fmt.Fprintf(w, "data: %s\n\n", line); werr != nil {
-			return werr
+		emitLine(line)
+		if werr := writeData(line); werr != nil {
+			reportStreamErr(werr)
+			return fmt.Errorf("output stream interrupted: %w", werr)
 		}
 	}
 
@@ -1114,8 +1190,19 @@ func (r *Runner) RunWithCallback(ctx context.Context, w io.Writer, scriptName st
 
 	full := r.runArgs(dockerSocket, img, scriptName, argv)
 
-	cmd := exec.CommandContext(ctx, r.dockerBin, full...)
-	cmd.Env = append(os.Environ(), "TERM=dumb")
+	cmdCtx, cancelCmd := context.WithCancel(ctx)
+	defer cancelCmd()
+
+	execCmd := r.commandContext
+	if execCmd == nil {
+		execCmd = exec.CommandContext
+	}
+	cmd := execCmd(cmdCtx, r.dockerBin, full...)
+	baseEnv := cmd.Env
+	if len(baseEnv) == 0 {
+		baseEnv = os.Environ()
+	}
+	cmd.Env = append(baseEnv, "TERM=dumb")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -1124,22 +1211,103 @@ func (r *Runner) RunWithCallback(ctx context.Context, w io.Writer, scriptName st
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+
+	interval := r.heartbeatInterval
+	if interval == 0 {
+		interval = defaultHeartbeatInterval
+	}
+	done := make(chan struct{})
+	var (
+		heartbeatWG sync.WaitGroup
+		stopOnce    sync.Once
+	)
+	stopHeartbeat := func() {
+		stopOnce.Do(func() {
+			close(done)
+		})
+		heartbeatWG.Wait()
+	}
+	defer stopHeartbeat()
+
+	if interval > 0 && w != io.Discard {
+		heartbeatWG.Add(1)
+		go func() {
+			defer heartbeatWG.Done()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-cmdCtx.Done():
+					return
+				case <-ticker.C:
+					writeMu.Lock()
+					if streamErr != nil {
+						writeMu.Unlock()
+						return
+					}
+					if wroteSinceTick {
+						wroteSinceTick = false
+						writeMu.Unlock()
+						continue
+					}
+					_, werr := io.WriteString(w, ": keepalive\n\n")
+					if werr == nil {
+						if f, ok := w.(interface{ Flush() }); ok {
+							f.Flush()
+						}
+						writeMu.Unlock()
+						continue
+					}
+					streamErr = werr
+					writeMu.Unlock()
+					reportStreamErr(werr)
+					cancelCmd()
+					return
+				}
+			}
+		}()
+	}
+
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := ansi.Strip(scanner.Text())
-		if onLine != nil {
-			onLine(line)
-		}
-		if _, werr := fmt.Fprintf(w, "data: %s\n\n", line); werr != nil {
-			_ = cmd.Process.Kill()
+		emitLine(line)
+		if werr := writeData(line); werr != nil {
+			reportStreamErr(werr)
+			cancelCmd()
 			break
 		}
-		if f, ok := w.(interface{ Flush() }); ok {
-			f.Flush()
-		}
 	}
-	return cmd.Wait()
+	scanErr := scanner.Err()
+	waitErr := cmd.Wait()
+	stopHeartbeat()
+
+	writeMu.Lock()
+	finalStreamErr := streamErr
+	writeMu.Unlock()
+	if finalStreamErr != nil {
+		return fmt.Errorf("output stream interrupted: %w", finalStreamErr)
+	}
+	if waitErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("command aborted (%w)", ctxErr)
+		}
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			if code := exitErr.ExitCode(); code >= 0 {
+				return &exitStatusError{code: code, err: exitErr}
+			}
+			return fmt.Errorf("command terminated: %w", waitErr)
+		}
+		return waitErr
+	}
+	if scanErr != nil {
+		return fmt.Errorf("read command output: %w", scanErr)
+	}
+	return nil
 }
 
 func stripAnsi(s string) string { return ansi.Strip(s) }

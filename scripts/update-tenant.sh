@@ -475,6 +475,7 @@ deploy_component() {
         fi
         return 1
     fi
+    log "Swapping ${component} image for ${app}..."
     if ! dokku_git_from_image "$app" "$image"; then
         record_failure "$component" "$image" "Dokku image swap failed"
         if ! rollback_component "$component"; then
@@ -482,6 +483,7 @@ deploy_component() {
         fi
         return 1
     fi
+    log "Verifying ${component} runtime identity and health for ${app}..."
     if ! verify_component "$component" "$app" "$values"; then
         record_failure "$component" "$image" "post-deploy /version identity verification failed"
         if ! rollback_component "$component"; then
@@ -511,6 +513,7 @@ deploy_component() {
         return 1
     fi
     DEPLOYED_COMPONENT["$component"]=1
+    log "Verified ${component} deployment for ${app}."
     return 0
 
 }
@@ -556,6 +559,7 @@ FRONTEND_APP="${TENANT_NAME}-frontend"
 if ! $ROUTING_ONLY; then
     prepare_backend_nats_url || exit 1
     prepare_backend_nats_credentials || exit 1
+    log "Ensuring backend host-gateway route for ${BACKEND_APP}..."
     ensure_dokku_host_gateway "$BACKEND_APP" || exit 1
 fi
 
@@ -575,13 +579,18 @@ fi
 # Keep the existing backend pointed at the daemon broker configured in the
 # same deployment config.env. The password is passed as a separate variable,
 # not embedded in NATS_URL.
-dokku config:set --no-restart "$BACKEND_APP" \
+log "Syncing backend NATS configuration for ${BACKEND_APP}..."
+if ! dokku config:set --no-restart "$BACKEND_APP" \
     NATS_URL="$BACKEND_NATS_URL" \
-    "${BACKEND_NATS_CREDENTIALS[@]}"
+    "${BACKEND_NATS_CREDENTIALS[@]}" >/dev/null 2>&1; then
+    error "Failed to sync backend NATS configuration for ${BACKEND_APP}."
+    exit 1
+fi
 
 # ---- Set env vars ----
 
 if [ -n "$BACKEND_IMAGE" ] || [ -n "$FRONTEND_IMAGE" ]; then
+    log "Verifying deployment state schema..."
     if ! ensure_deployment_state_schema; then
         error "Deployment state schema is unavailable; refusing an untracked deployment."
         exit 1
@@ -590,7 +599,7 @@ fi
 for ev in "${ENV_VARS[@]+"${ENV_VARS[@]}"}"; do
     if [[ "$ev" == *"="* ]]; then
         log "Setting env key: ${ev%%=*}"
-        dokku config:set --no-restart "$BACKEND_APP" "$ev"
+        dokku config:set --no-restart "$BACKEND_APP" "$ev" >/dev/null
     fi
 done
 
@@ -598,9 +607,11 @@ done
 # Pull each image first so image_version_label can inspect the manifest, then
 # run the drift preflight before the provenance-verified swaps.
 if [ -n "$BACKEND_IMAGE" ]; then
+    log "Verifying/pulling backend image: ${BACKEND_IMAGE}"
     ensure_update_image_available "$BACKEND_IMAGE"
 fi
 if [ -n "$FRONTEND_IMAGE" ]; then
+    log "Verifying/pulling frontend image: ${FRONTEND_IMAGE}"
     ensure_update_image_available "$FRONTEND_IMAGE"
 fi
 
@@ -611,6 +622,7 @@ for component in backend frontend; do
     image="${!image:-}"
     [ -n "$image" ] || continue
     app="${TENANT_NAME}-${component}"
+    log "Preparing ${component} deployment metadata for ${app}..."
     if ! capture_runtime_config "$app"; then
         error "${app}: failed to capture current runtime identity"
         exit 1
@@ -720,6 +732,7 @@ else
     # APP_DOMAIN/API_URL are runtime config, so apply them even when no
     # image update or explicit --restart was requested.
     if [ "$ROUTING_RESTARTED" != "true" ]; then
+        log "Restarting frontend ${FRONTEND_APP} to apply runtime config..."
         dokku ps:restart "$FRONTEND_APP"
     fi
 fi

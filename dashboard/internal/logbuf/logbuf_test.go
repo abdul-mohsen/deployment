@@ -1,6 +1,7 @@
 package logbuf
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -80,5 +81,120 @@ func TestPersistentStoreUsesOpaqueKeyFilename(t *testing.T) {
 	}
 	if len(files) != 1 {
 		t.Fatalf("got %d persisted files, want 1", len(files))
+	}
+}
+
+func TestClearRemovesInMemoryEntriesAndIsIdempotent(t *testing.T) {
+	store := New(10)
+	if err := store.Append("activity:tenant:acme", "first"); err != nil {
+		t.Fatalf("append acme: %v", err)
+	}
+	if err := store.Append("activity:tenant:other", "keep"); err != nil {
+		t.Fatalf("append other: %v", err)
+	}
+
+	if err := store.Clear("activity:tenant:acme"); err != nil {
+		t.Fatalf("Clear(acme): %v", err)
+	}
+	if got := store.Snapshot("activity:tenant:acme"); len(got) != 0 {
+		t.Fatalf("Snapshot(acme) after Clear = %v, want empty", got)
+	}
+	if got := store.Snapshot("activity:tenant:other"); len(got) != 1 || got[0].Line != "keep" {
+		t.Fatalf("Snapshot(other) was affected by Clear(acme): %+v", got)
+	}
+
+	// Clearing an already-cleared or never-seen key is idempotent.
+	if err := store.Clear("activity:tenant:acme"); err != nil {
+		t.Fatalf("second Clear(acme): %v", err)
+	}
+	if err := store.Clear("activity:tenant:missing"); err != nil {
+		t.Fatalf("Clear(missing): %v", err)
+	}
+}
+
+func TestClearRemovesPersistedFileAcrossReload(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewPersistent(10, dir)
+	if err != nil {
+		t.Fatalf("create store: %v", err)
+	}
+	if err := store.Append("activity:tenant:acme", "stale line"); err != nil {
+		t.Fatalf("append acme: %v", err)
+	}
+	if err := store.Append("activity:tenant:keep", "keep line"); err != nil {
+		t.Fatalf("append keep: %v", err)
+	}
+
+	if err := store.Clear("activity:tenant:acme"); err != nil {
+		t.Fatalf("Clear(acme): %v", err)
+	}
+	if got := store.Snapshot("activity:tenant:acme"); len(got) != 0 {
+		t.Fatalf("Snapshot(acme) after Clear = %v, want empty", got)
+	}
+	// Idempotent when file is already removed.
+	if err := store.Clear("activity:tenant:acme"); err != nil {
+		t.Fatalf("second Clear(acme): %v", err)
+	}
+	if err := store.Clear("activity:tenant:never-existed"); err != nil {
+		t.Fatalf("Clear(never-existed): %v", err)
+	}
+
+	files, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("got %d persisted files after Clear, want 1 (%v)", len(files), files)
+	}
+
+	reloaded, err := NewPersistent(10, dir)
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+	if got := reloaded.Snapshot("activity:tenant:acme"); len(got) != 0 {
+		t.Fatalf("reloaded Snapshot(acme) = %v, want empty", got)
+	}
+	if got := reloaded.Snapshot("activity:tenant:keep"); len(got) != 1 || got[0].Line != "keep line" {
+		t.Fatalf("reloaded Snapshot(keep) = %+v, want keep line", got)
+	}
+
+	// Appending again after Clear persists cleanly.
+	if err := reloaded.Append("activity:tenant:acme", "fresh line"); err != nil {
+		t.Fatalf("append after clear: %v", err)
+	}
+	reloaded2, err := NewPersistent(10, dir)
+	if err != nil {
+		t.Fatalf("second reload: %v", err)
+	}
+	if got := reloaded2.Snapshot("activity:tenant:acme"); len(got) != 1 || got[0].Line != "fresh line" {
+		t.Fatalf("second reloaded Snapshot(acme) = %+v, want fresh line", got)
+	}
+}
+
+func TestClearPreservesMemoryWhenDiskRemoveFails(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewPersistent(10, dir)
+	if err != nil {
+		t.Fatalf("create store: %v", err)
+	}
+	const key = "activity:tenant:locked"
+	if err := store.Append(key, "must remain"); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	// Replace the JSONL file with a non-empty directory so os.Remove fails
+	// with a non-ErrNotExist error on every platform.
+	p := store.filePath(key)
+	if err := os.Remove(p); err != nil {
+		t.Fatalf("remove original file: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(p, "child"), 0o700); err != nil {
+		t.Fatalf("create obstructing dir: %v", err)
+	}
+
+	if err := store.Clear(key); err == nil {
+		t.Fatal("expected Clear() to fail when persisted file cannot be removed")
+	}
+	if got := store.Snapshot(key); len(got) != 1 || got[0].Line != "must remain" {
+		t.Fatalf("in-memory entries were cleared despite disk remove error: %+v", got)
 	}
 }

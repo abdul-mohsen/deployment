@@ -249,7 +249,11 @@
 <div id="tenant-activity-panel" class="panel activity-panel operation-panel" data-state="idle" data-operation-state="idle" aria-busy="false">
   <div class="panel-toolbar operation-toolbar">
     <span class="panel-title">Action output</span>
-    <span id="tenant-out-status" class="operation-status operation-status-idle" data-operation-status="idle">Idle</span>
+    <div class="panel-toolbar-right">
+      <button id="tenant-refresh-out" type="button" class="btn btn-secondary btn-sm" aria-controls="tenant-out">Refresh</button>
+      <button id="tenant-clear-out" type="button" class="btn btn-secondary btn-sm" aria-controls="tenant-out">Clear</button>
+      <span id="tenant-out-status" class="operation-status operation-status-idle" data-operation-status="idle">Idle</span>
+    </div>
   </div>
   <div id="tenant-out-status-detail" class="operation-detail" data-operation-detail role="status" aria-live="polite">
     Ready — run a tenant action to see activity.
@@ -386,6 +390,8 @@
 
   const out = document.getElementById('tenant-out');
   const activityPanel = document.getElementById('tenant-activity-panel');
+  const refreshOutBtn = document.getElementById('tenant-refresh-out');
+  const clearOutBtn = document.getElementById('tenant-clear-out');
   const activityStore = window.DashboardOperation.createStore('dashboard:tenant-activity:' + tenant);
   const form = document.getElementById('tenant-version-form');
   const backupTbody = document.getElementById('backup-tbody');
@@ -401,6 +407,9 @@
   let activityState = 'idle';
   let tenantActionBusy = false;
   let activityDirty = false;
+  let clearInProgress = false;
+  let clearActivityPromise = null;
+  let activityEpoch = 0;
 
   // ── Output terminal helpers ────────────────────────────────
   function emptyMarkup() {
@@ -411,14 +420,25 @@
     activityStore.save(activityLines, activityState);
   }
 
+  function syncClearButtonState() {
+    if (!clearOutBtn) return;
+    const busy = activityState === 'running' || clearInProgress;
+    clearOutBtn.disabled = busy;
+    clearOutBtn.setAttribute('aria-busy', String(busy));
+  }
+
   function setActivityState(state, detail) {
     activityState = window.DashboardOperation.setState(activityPanel, state, detail);
+    syncClearButtonState();
     persistActivity();
   }
 
   function append(line, persist = true, announce = true) {
     const value = window.stripTerminalControls(String(line));
-    if (persist) activityDirty = true;
+    if (persist) {
+      activityDirty = true;
+      activityEpoch++;
+    }
     activityLines.push(value);
     activityLines = activityLines.slice(-window.DashboardOperation.maxEntries);
     out.querySelector('.terminal-empty')?.remove();
@@ -444,23 +464,102 @@
     setActivityState(recovered, detail);
   }
 
-  async function loadActivity() {
+  function clearActivity() {
+    if (clearInProgress || activityState === 'running') return clearActivityPromise;
+    clearInProgress = true;
+    const myEpoch = ++activityEpoch;
+    syncClearButtonState();
+    const task = (async () => {
+      try {
+        try {
+          await fetch('/api/tenants/' + encodeURIComponent(tenant) + '/activity/clear', { method: 'POST' });
+        } catch (_) {
+          // Best-effort server clear; still clear browser-side state below.
+        }
+        if (activityState === 'running' || activityEpoch !== myEpoch) return;
+        activityDirty = true;
+        activityLines = [];
+        out.innerHTML = emptyMarkup();
+        activityState = window.DashboardOperation.setState(activityPanel, 'idle', 'Ready — activity log cleared.');
+        activityStore.clear();
+      } finally {
+        clearInProgress = false;
+        if (clearActivityPromise === task) clearActivityPromise = null;
+        syncClearButtonState();
+      }
+    })();
+    clearActivityPromise = task;
+    return task;
+  }
+
+  async function loadActivity(force = false, opts = {}) {
+    if (!force && (activityDirty || activityLines.length > 0)) return false;
+    const preserveState = !!opts.preserveState;
+    const keepExistingIfEmpty = !!opts.keepExistingIfEmpty;
+    const fromDisconnect = !!opts.fromDisconnect;
+    const myEpoch = activityEpoch;
+    if (refreshOutBtn && force) {
+      refreshOutBtn.disabled = true;
+      refreshOutBtn.setAttribute('aria-busy', 'true');
+    }
     try {
-      const res = await fetch('/api/tenants/' + tenant + '/activity');
-      if (!res.ok) return;
+      const res = await fetch('/api/tenants/' + encodeURIComponent(tenant) + '/activity', { cache: 'no-store' });
+      if (!res.ok) return false;
       const data = await res.json();
       const entries = data.entries || [];
-      if (activityDirty || activityLines.length > 0) return;
+      if (activityState === 'running' || clearInProgress || (!fromDisconnect && activityEpoch !== myEpoch)) {
+        return false;
+      }
+      if (!force && (activityDirty || activityLines.length > 0)) return false;
+      if (force && keepExistingIfEmpty && entries.length === 0) {
+        return false;
+      }
+      if (force) {
+        activityLines = [];
+        out.innerHTML = '';
+      }
       entries.forEach((entry) => {
         const at = entry.at ? String(entry.at).replace('T', ' ').replace(/\.\d+Z$/, 'Z') + ' ' : '';
         append(at + (entry.line || ''), false, false);
       });
-      if (entries.length) setActivityState('success', 'Loaded saved tenant activity.');
+      if (activityLines.length === 0) {
+        out.innerHTML = emptyMarkup();
+      }
+      persistActivity();
+      if (!preserveState) {
+        if (entries.length) {
+          const lastLine = String(entries[entries.length - 1]?.line || '');
+          const endedFailed = /failed|ERROR:/i.test(lastLine);
+          setActivityState(
+            endedFailed ? 'failure' : 'success',
+            force ? 'Refreshed server activity log.' : 'Loaded saved tenant activity.'
+          );
+        } else if (force) {
+          activityState = window.DashboardOperation.setState(activityPanel, 'idle', 'Ready — no server activity recorded.');
+          syncClearButtonState();
+          activityStore.clear();
+        }
+      }
       out.scrollTop = out.scrollHeight;
+      return entries.length > 0;
     } catch (_) {
       // Activity is supplemental; the live operation output remains usable.
+      return false;
+    } finally {
+      if (refreshOutBtn && force) {
+        refreshOutBtn.disabled = false;
+        refreshOutBtn.setAttribute('aria-busy', 'false');
+      }
     }
   }
+
+  refreshOutBtn?.addEventListener('click', () => {
+    if (activityState === 'running') return;
+    void loadActivity(true);
+  });
+  clearOutBtn?.addEventListener('click', () => {
+    void clearActivity();
+  });
 
   function escapeHTML(value) {
     return String(value ?? '').replace(/[&<>"']/g, c => ({
@@ -469,8 +568,12 @@
   }
 
   async function streamSSE(url, method, body) {
+    activityEpoch++;
     setActivityState('running', 'Running — streaming operation output…');
     append('--- ' + method + ' ' + url + ' @ ' + new Date().toISOString() + ' ---', true, false);
+    if (clearActivityPromise) {
+      await clearActivityPromise.catch(() => {});
+    }
     const opts = { method };
     if (body) {
       opts.headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
@@ -483,35 +586,96 @@
         setActivityState('failure', 'Failed — the operation returned HTTP ' + res.status + '.');
         return false;
       }
+      if (!res.body || typeof res.body.getReader !== 'function') {
+        throw new Error('response stream unavailable');
+      }
       const reader = res.body.getReader();
       const dec = new TextDecoder();
-      let buf = '', streamFailed = false;
+      let buf = '';
+      let streamFailed = false;
+      let lastError = '';
+      let sawDone = false;
+
+      const handleBlock = (block) => {
+        let eventName = 'message';
+        const dataLines = [];
+        for (const rawLine of block.split('\n')) {
+          const ln = rawLine.replace(/\r$/, '');
+          if (!ln || ln.startsWith(':')) continue;
+          if (ln.startsWith('event:')) {
+            eventName = ln.slice(6).trim() || 'message';
+          } else if (ln.startsWith('data:')) {
+            let val = ln.slice(5);
+            if (val.startsWith(' ')) val = val.slice(1);
+            dataLines.push(val);
+          }
+        }
+        if (eventName === 'error') {
+          streamFailed = true;
+          const detail = dataLines.join('\n').trim();
+          lastError = detail || 'unknown error';
+          if (detail) {
+            detail.split('\n').forEach((line, idx) => {
+              append(idx === 0 ? '✖ FAILED: ' + line : '  ' + line);
+            });
+          } else {
+            append('✖ FAILED');
+          }
+        } else if (eventName === 'done') {
+          sawDone = true;
+        } else if (dataLines.length) {
+          for (const line of dataLines) append(line);
+        }
+      };
+
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
-        buf += dec.decode(value, { stream: true });
+        buf += dec.decode(value, { stream: true }).replace(/\r\n/g, '\n');
         let idx;
         while ((idx = buf.indexOf('\n\n')) >= 0) {
           const block = buf.slice(0, idx);
           buf = buf.slice(idx + 2);
-          for (const ln of block.split('\n')) {
-            if (ln.startsWith('data: ')) append(ln.slice(6));
-            if (ln.startsWith('event: error')) {
-              streamFailed = true;
-              append('✖ FAILED');
-            }
-          }
+          handleBlock(block);
         }
       }
+      buf += dec.decode().replace(/\r\n/g, '\n');
+      if (buf.trim()) handleBlock(buf);
+
       if (streamFailed) {
-        setActivityState('failure', 'Failed — the operation reported an error.');
+        setActivityState('failure', 'Failed — ' + (lastError || 'the operation reported an error.'));
+        return false;
+      }
+      if (!sawDone) {
+        const msg = 'stream closed before completion';
+        append('✖ Operation stream interrupted: ' + msg + ' — reloading server activity log…');
+        setActivityState('failure', 'Failed — operation stream interrupted: ' + msg + ' — reloading server activity log…');
+        const disconnectEpoch = activityEpoch;
+        const reloaded = await loadActivity(true, {
+          preserveState: true,
+          keepExistingIfEmpty: true,
+          fromDisconnect: true,
+        });
+        if (activityState === 'running' || activityEpoch !== disconnectEpoch) return false;
+        if (reloaded) append('✖ Operation stream interrupted: ' + msg);
+        setActivityState('failure', 'Failed — operation stream interrupted: ' + msg);
         return false;
       }
       setActivityState('success', 'Success — operation completed.');
       return true;
     } catch (e) {
-      append('✖ Operation failed: ' + (e && e.message ? e.message : e));
-      setActivityState('failure', 'Failed — the operation stream could not be completed.');
+      const msg = e && e.message ? e.message : String(e || 'stream error');
+      append('✖ Operation stream interrupted: ' + msg + ' — reloading server activity log…');
+      setActivityState('failure', 'Failed — operation stream interrupted: ' + msg + ' — reloading server activity log…');
+      const disconnectEpoch = activityEpoch;
+      const reloaded = await loadActivity(true, {
+        preserveState: true,
+        keepExistingIfEmpty: true,
+        fromDisconnect: true,
+      });
+      if (activityState === 'running' || activityEpoch !== disconnectEpoch) return false;
+      if (reloaded) append('✖ Operation stream interrupted: ' + msg);
+      setActivityState('failure', 'Failed — operation stream interrupted: ' + msg);
       return false;
     }
   }
@@ -569,6 +733,9 @@
       setActivityState('running', 'Running — applying ' + verb + ' to ' + tenant + '…');
       append('--- ' + verb + ' ' + tenant + ' ---', true, false);
       try {
+        if (clearActivityPromise) {
+          await clearActivityPromise.catch(() => {});
+        }
         const res = await fetch('/tenants/' + tenant + '/' + verb, { method: 'POST' });
         append(await res.text());
         setActivityState(res.ok ? 'success' : 'failure',

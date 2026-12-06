@@ -37,6 +37,11 @@ case "$1" in
                     echo "--add-host=host.docker.internal:host-gateway"
                 fi
                 ;;
+            *"config:set"*)
+                if [ "${MOCK_ECHO_CONFIG_SET:-0}" = "1" ]; then
+                    printf 'Setting config vars\n%s\n' "$*"
+                fi
+                ;;
             *" grep -q"*) exit 1 ;;
         esac
         ;;
@@ -120,3 +125,72 @@ if grep -Fq 'docker-options:' "$DOCKER_LOG"; then
 fi
 
 pass "tenant update repairs routing, ensures host-gateway on --env updates, and rebuilds an existing backend to apply new host options"
+
+# Verify step-by-step progress logs and zero secret leakage even when Dokku
+# echoes config:set arguments to stdout.
+cat > "$tmpdir/config-nats.env" <<'CONFIG'
+BASE_DOMAIN=example.com
+PUBLIC_PROTOCOL=https
+DASHBOARD_ENV=prod
+NATS_USER=nats-test-user
+NATS_PASSWORD=super-secret-nats-pass-42
+CONFIG
+
+: > "$DOCKER_LOG"
+progress_out="$(
+    MOCK_ECHO_CONFIG_SET=1 \
+    bash scripts/update-tenant.sh old --config "$tmpdir/config-nats.env" 2>&1
+)"
+
+prev_line=0
+for step in \
+    "Ensuring backend host-gateway route for old-backend..." \
+    "Synchronizing tenant routing: https://old.example.com" \
+    "Reconciling domains and app config for old..." \
+    "Restarting frontend old-frontend to apply routing changes..." \
+    "Reconciling OpenObserve telemetry for old..." \
+    "Routing and telemetry reconciliation complete for old." \
+    "Syncing backend NATS configuration for old-backend..." \
+    "Done. Verified deployment identity persisted for old."; do
+    line_no="$(printf '%s\n' "$progress_out" | grep -nF "$step" | head -1 | cut -d: -f1 || true)"
+    [ -n "$line_no" ] || fail "missing progress log: $step"
+    [ "$line_no" -gt "$prev_line" ] || fail "progress log out of order: $step"
+    prev_line="$line_no"
+done
+
+if printf '%s\n' "$progress_out" | grep -Fq 'super-secret-nats-pass-42'; then
+    fail "update-tenant.sh leaked NATS_PASSWORD in progress output"
+fi
+
+# Verify image pull progress log appears before image pull.
+: > "$DOCKER_LOG"
+img_progress_out="$(
+    bash scripts/update-tenant.sh old \
+        --frontend-image repo/ifritah-web:broken \
+        --config "$tmpdir/config.env" 2>&1 || true
+)"
+printf '%s\n' "$img_progress_out" | grep -Fq "Verifying/pulling frontend image: repo/ifritah-web:broken" \
+    || fail "missing frontend image verification/pull progress log"
+
+# Verify --routing-only progress logs omit backend host-gateway and NATS steps.
+: > "$DOCKER_LOG"
+routing_only_out="$(
+    bash scripts/update-tenant.sh old --routing-only --config "$tmpdir/config.env" 2>&1
+)"
+for step in \
+    "Synchronizing tenant routing: https://old.example.com" \
+    "Reconciling domains and app config for old..." \
+    "Reconciling OpenObserve telemetry for old..." \
+    "Routing and telemetry reconciliation complete for old." \
+    "Routing synchronized. No image deployment requested."; do
+    printf '%s\n' "$routing_only_out" | grep -Fq "$step" \
+        || fail "missing --routing-only progress log: $step"
+done
+if printf '%s\n' "$routing_only_out" | grep -Fq "Ensuring backend host-gateway route"; then
+    fail "--routing-only unexpectedly logged backend host-gateway step"
+fi
+if printf '%s\n' "$routing_only_out" | grep -Fq "Syncing backend NATS configuration"; then
+    fail "--routing-only unexpectedly logged NATS sync step"
+fi
+
+pass "update-tenant emits ordered step-by-step progress logs without leaking secrets"

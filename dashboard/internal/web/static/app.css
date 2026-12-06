@@ -298,6 +298,8 @@ input, select, textarea { font: inherit; color: inherit; }
 .btn-success:hover { background: rgba(63,185,80,.2); }
 .btn-danger    { background: var(--red-bg); border-color: var(--red-bd); color: var(--red); }
 .btn-danger:hover { background: rgba(248,81,73,.2); }
+.btn-sm { height: 26px; padding: 0 10px; font-size: 11px; }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
 
 /* ── Badges ──────────────────────────────────────────────── */
 .badge {
